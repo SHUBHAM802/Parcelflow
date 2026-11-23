@@ -1,7 +1,7 @@
 import React from 'react';
 import { useAuth } from '../../../shared/store/authContext';
 import { ParcelFlowLogo } from '../../../shared/components/ParcelFlowLogo';
-import { ShieldCheck, BarChart3, RefreshCw, LogOut } from 'lucide-react';
+import { ShieldCheck, RefreshCw, LogOut } from 'lucide-react';
 
 interface AdminHeaderProps {
   onRefresh?: () => void;
