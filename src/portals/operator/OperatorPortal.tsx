@@ -78,16 +78,36 @@ export const OperatorPortal: React.FC = () => {
       fetchAlerts();
     };
 
-    socket.on('machine:status', handleMachineStatus);
-    socket.on('order:status:changed', handleQueueChange);
-    socket.on('alert:created', (alert: any) => {
-      showToast(`ALERT [${alert.severity.toUpperCase()}]: ${alert.message}`, alert.severity === 'critical' ? 'error' : 'warning');
+    const handleOrderCreated = (payload: any) => {
+      showToast(
+        `New Order Received: ${payload.orderId} (${payload.primaryItemName || 'Item'}) -> ${payload.assignedBin || payload.destinationCity}`,
+        'info'
+      );
+      fetchQueue();
       fetchAlerts();
-    });
+    };
+
+    const handleAlertCreated = (alert: any) => {
+      showToast(`ALERT [${(alert.severity || 'info').toUpperCase()}]: ${alert.message}`, alert.severity === 'critical' ? 'error' : 'warning');
+      fetchAlerts();
+    };
+
+    socket.on('machine:status', handleMachineStatus);
+    socket.on('order:created', handleOrderCreated);
+    socket.on('order:status:changed', handleQueueChange);
+    socket.on('order:status_changed', handleQueueChange);
+    socket.on('hardware:pipeline_updated', handleQueueChange);
+    socket.on('hardware:trash_detected', handleQueueChange);
+    socket.on('alert:created', handleAlertCreated);
 
     return () => {
       socket.off('machine:status', handleMachineStatus);
+      socket.off('order:created', handleOrderCreated);
       socket.off('order:status:changed', handleQueueChange);
+      socket.off('order:status_changed', handleQueueChange);
+      socket.off('hardware:pipeline_updated', handleQueueChange);
+      socket.off('hardware:trash_detected', handleQueueChange);
+      socket.off('alert:created', handleAlertCreated);
     };
   }, []);
 
@@ -133,7 +153,7 @@ export const OperatorPortal: React.FC = () => {
       queue.packing.length +
       queue.ready.length +
       queue.conveyor.length,
-    picking: queue.picking.length,
+    picking: queue.newOrders.length + queue.picking.length,
     packing: queue.packing.length,
     alerts: alertCount
   };
@@ -178,6 +198,7 @@ export const OperatorPortal: React.FC = () => {
           {activeTab === 'picking' && (
             <OperatorPicking
               selectedOrderId={selectedOrderId}
+              machineState={machineState}
               onPickingCompleted={() => {
                 fetchQueue();
                 setActiveTab('packing');

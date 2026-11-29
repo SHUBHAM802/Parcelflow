@@ -141,7 +141,7 @@ export const CustomerTracking: React.FC<CustomerTrackingProps> = ({
                   <p className="text-xs opacity-90 mt-0.5">
                     {isDelivered ? 'Your items have been safely delivered to your destination address.' :
                      isInTransit ? 'Your package has been dispatched and is traveling via logistics carrier.' :
-                     'Your items (12V SMPS, GPS module, or ESP 32) are currently being processed, picked, or sorted on the warehouse conveyor.'}
+                     'Your items (12V 1A SMPS, GPS module, or ESP 32) are currently being processed, picked, or sorted on the warehouse conveyor.'}
                   </p>
                 </div>
               </div>

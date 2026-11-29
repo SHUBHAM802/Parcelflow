@@ -114,6 +114,33 @@ export interface Order {
   primary_rack_location?: string;
   picking_status?: string;
   packing_status?: string;
+  qr_code_data?: string;
+  hardware?: OrderHardwareState | null;
+}
+
+export interface OrderHardwareState {
+  order_id: string;
+  qr_code_data: string;
+  ir1_detected: number | boolean;
+  ir1_at?: string | null;
+  camera_scanned: number | boolean;
+  qr_verified: number | boolean;
+  scanned_qr_text?: string | null;
+  camera_at?: string | null;
+  ir3_detected: number | boolean;
+  ir3_at?: string | null;
+  robo_sorted: number | boolean;
+  robo_at?: string | null;
+  is_trashed: number | boolean;
+  updated_at?: string | null;
+}
+
+export interface TrashLog {
+  id: string;
+  order_id: string | null;
+  reason: string;
+  assigned_bin: string;
+  detected_at: string;
 }
 
 export interface OrderItem {
@@ -194,10 +221,25 @@ export interface SortingLog {
   duration_ms: number;
 }
 
+export interface MachinePendingCommand {
+  command: 'WAIT' | 'SORT_TO_BIN' | 'ROUTE_TO_TRASH';
+  orderId: string | null;
+  targetBin: string | null;
+  servoAngle: number;
+  updatedAt: string;
+}
+
 export interface MachineState {
   esp32: 'ONLINE' | 'OFFLINE';
   wifi: 'CONNECTED' | 'DISCONNECTED';
   sensor: 'ACTIVE' | 'IDLE';
+  ir1Sensor?: 'ACTIVE' | 'IDLE';
+  ir3Sensor?: 'ACTIVE' | 'IDLE';
+  cameraStatus?: 'SCANNING' | 'VERIFIED' | 'NO_QR_ALERT' | 'IDLE';
+  lastScannedQr?: string | null;
+  lastScannedOrderId?: string | null;
+  trashCount?: number;
+  pendingCommand?: MachinePendingCommand | null;
   conveyor: 'RUNNING' | 'STOPPED' | 'PAUSED' | 'EMERGENCY_STOPPED';
   robot: 'READY' | 'BUSY' | 'IDLE' | 'FAULT';
   motorRpm: number;

@@ -6,8 +6,20 @@ import {
   stopConveyor,
   pauseConveyor,
   emergencyStop,
-  simulateFault
+  simulateFault,
+  triggerIr1Sensor,
+  processCameraQrScan,
+  triggerIr3Sensor,
+  executeRobotSort,
+  ensureOrderHardwareRecord,
+  getTrashCount,
+  machineState
 } from './hardware-simulator';
+import {
+  buildOrderQrPayload,
+  resolveDestinationBin,
+  getServoAngleForBin
+} from '../shared/lib/sortingPipeline';
 import {
   hashPassword,
   verifyPassword,
@@ -18,6 +30,8 @@ import {
 } from './auth';
 import { transitionOrderStatus, isValidTransition } from './orderStateMachine';
 import { Server as SocketIOServer } from 'socket.io';
+
+const DEVICE_TOKEN = process.env.DEVICE_TOKEN || 'parcelflow-esp32-dev-token';
 
 export function createApiRouter(io: SocketIOServer) {
   const router = Router();
@@ -59,6 +73,24 @@ export function createApiRouter(io: SocketIOServer) {
   // Helper to optionally resolve user without blocking
   const optionalUser = (req: Request) => {
     return extractUserFromRequest(req);
+  };
+
+  // Allows either logged-in Operator/Admin OR ESP32 device with x-device-token
+  const requireStaffOrDevice = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    const devToken = (req.headers['x-device-token'] as string) || (req.query.deviceToken as string);
+    if (devToken && devToken === DEVICE_TOKEN) {
+      req.user = { id: 'esp32-device', email: 'esp32@parcelflow.local', role: 'operator', name: 'ESP32 Controller' };
+      return next();
+    }
+    const user = extractUserFromRequest(req);
+    if (!user) {
+      return res.status(401).json({ error: 'Authentication or valid x-device-token required.' });
+    }
+    if (user.role !== 'operator' && user.role !== 'admin') {
+      return res.status(403).json({ error: 'Access denied. Warehouse operator, admin, or device token required.' });
+    }
+    req.user = user;
+    next();
   };
 
   // ==========================================
@@ -570,24 +602,39 @@ export function createApiRouter(io: SocketIOServer) {
 
   router.post(['/addresses', '/auth/addresses'], requireUser, (req: AuthenticatedRequest, res: Response) => {
     const userId = req.user!.id;
-    const { label, full_name, phone, line1, line2, city, state, pincode, is_default } = req.body;
+    const {
+      label,
+      full_name,
+      fullName,
+      phone,
+      line1,
+      line2,
+      city,
+      state,
+      pincode,
+      is_default,
+      isDefault
+    } = req.body;
 
     if (!line1 || !city || !pincode) {
       return res.status(400).json({ error: 'Address line, city, and pincode are required' });
     }
 
+    const resolvedName = full_name ?? fullName ?? '';
+    const resolvedDefault = (is_default ?? isDefault) ? 1 : 0;
     const id = `addr-${Date.now()}`;
-    if (is_default) {
+    if (resolvedDefault) {
       run('UPDATE addresses SET is_default = 0 WHERE customer_id = ?', [userId]);
     }
 
     run(
       `INSERT INTO addresses (id, customer_id, label, full_name, phone, line1, line2, city, state, pincode, is_default)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [id, userId, label || 'Home', full_name || '', phone || '', line1, line2 || '', city, state || '', pincode, is_default ? 1 : 0]
+      [id, userId, label || 'Home', resolvedName, phone || '', line1, line2 || '', city, state || '', pincode, resolvedDefault]
     );
 
-    return res.json({ id, success: true });
+    const created = queryOne('SELECT * FROM addresses WHERE id = ?', [id]);
+    return res.json({ ...(created || {}), id, success: true });
   });
 
   router.put(['/addresses/:id', '/auth/addresses/:id'], requireUser, (req: AuthenticatedRequest, res: Response) => {
@@ -719,8 +766,9 @@ export function createApiRouter(io: SocketIOServer) {
     const picking = queryOne('SELECT * FROM picking_tasks WHERE order_id = ?', [id]);
     const packing = queryOne('SELECT * FROM packing_tasks WHERE order_id = ?', [id]);
     const sorting = queryOne('SELECT * FROM sorting_logs WHERE order_id = ?', [id]);
+    const hardware = ensureOrderHardwareRecord(id);
 
-    return res.json({ order, items, history, picking, packing, sorting });
+    return res.json({ order, items, history, picking, packing, sorting, hardware });
   });
 
   // REAL ORDER CREATION & CHECKOUT
@@ -812,13 +860,23 @@ export function createApiRouter(io: SocketIOServer) {
 
     const lowStockAlerts: { productId: string; productName: string; remaining: number }[] = [];
 
+    const destinations = query<{ city: string; bin_label: string }>('SELECT city, bin_label FROM destinations');
+    const assignedBin = resolveDestinationBin(destinationCity, destinations);
+    const primaryItemName = validatedItems[0]?.product?.name || '12V 1A SMPS';
+    const qrCodeData = buildOrderQrPayload({
+      orderId,
+      itemName: primaryItemName,
+      destinationCity,
+      binLabel: assignedBin
+    });
+
     // 5. Execute transaction: Atomic creation and inventory decrement
     try {
       transaction(() => {
         run(
-          `INSERT INTO orders (id, customer_id, address_id, destination_city, status, payment_status, payment_method, subtotal, gst_amount, total_amount, created_at, updated_at)
-          VALUES (?, ?, ?, ?, 'CONFIRMED', 'PAID', ?, ?, ?, ?, ?, ?)`,
-          [orderId, user.id, addressId || null, destinationCity, paymentMethod || 'UPI', subtotal, gst, total, now, now]
+          `INSERT INTO orders (id, customer_id, address_id, destination_city, status, payment_status, payment_method, subtotal, gst_amount, total_amount, assigned_bin, created_at, updated_at)
+          VALUES (?, ?, ?, ?, 'CONFIRMED', 'PAID', ?, ?, ?, ?, ?, ?, ?)`,
+          [orderId, user.id, addressId || null, destinationCity, paymentMethod || 'UPI', subtotal, gst, total, assignedBin, now, now]
         );
 
         for (const item of validatedItems) {
@@ -861,12 +919,18 @@ export function createApiRouter(io: SocketIOServer) {
           [`hist-${orderId}-1`, orderId, now]
         );
         run(
-          "INSERT INTO order_status_history (id, order_id, status, note, changed_at) VALUES (?, ?, 'CONFIRMED', 'Payment verified successfully', ?)",
+          "INSERT INTO order_status_history (id, order_id, status, note, changed_at) VALUES (?, ?, 'CONFIRMED', 'Payment verified successfully — QR generated for Operator Picking', ?)",
           [`hist-${orderId}-2`, orderId, now]
         );
 
         // Picking task
         run("INSERT INTO picking_tasks (id, order_id, status) VALUES (?, ?, 'PENDING')", [`pick-${orderId}`, orderId]);
+
+        // Pre-generate QR code & hardware checklist state for Operator Picking Screen
+        run(
+          "INSERT INTO order_hardware_state (order_id, qr_code_data, updated_at) VALUES (?, ?, ?)",
+          [orderId, qrCodeData, now]
+        );
 
         // Invoice record
         run("INSERT INTO invoices (id, order_id, gstin, issued_at) VALUES (?, ?, '27AABCP1234F1Z9', ?)", [
@@ -885,13 +949,21 @@ export function createApiRouter(io: SocketIOServer) {
       return res.status(500).json({ error: 'Order creation failed. Please try again.' });
     }
 
-    // 6. Emit real-time updates via Socket.io
-    io.emit('order:status_changed', {
+    // 6. Emit real-time updates via Socket.io (both event naming conventions)
+    const statusPayload = {
       orderId,
       oldStatus: 'PLACED',
       newStatus: 'CONFIRMED',
+      status: 'CONFIRMED',
+      destinationCity,
+      assignedBin,
+      qrCodeData,
+      primaryItemName,
       timestamp: now
-    });
+    };
+    io.emit('order:created', statusPayload);
+    io.emit('order:status_changed', statusPayload);
+    io.emit('order:status:changed', statusPayload);
 
     for (const alert of lowStockAlerts) {
       io.emit('inventory:low_stock', {
@@ -903,9 +975,12 @@ export function createApiRouter(io: SocketIOServer) {
 
     return res.json({
       success: true,
+      id: orderId,
       orderId,
       invoiceId,
       destinationCity,
+      assignedBin,
+      qrCodeData,
       subtotal,
       gst,
       total
@@ -1051,22 +1126,80 @@ export function createApiRouter(io: SocketIOServer) {
         (SELECT p.name FROM order_items oi JOIN products p ON oi.product_id = p.id WHERE oi.order_id = o.id LIMIT 1) as primary_product_name,
         (SELECT p.warehouse_rack_location FROM order_items oi JOIN products p ON oi.product_id = p.id WHERE oi.order_id = o.id LIMIT 1) as primary_rack_location,
         pt.status as picking_status,
-        pkt.status as packing_status
+        pkt.status as packing_status,
+        ohs.qr_code_data,
+        ohs.ir1_detected,
+        ohs.ir1_at,
+        ohs.camera_scanned,
+        ohs.qr_verified,
+        ohs.scanned_qr_text,
+        ohs.camera_at,
+        ohs.ir3_detected,
+        ohs.ir3_at,
+        ohs.robo_sorted,
+        ohs.robo_at,
+        ohs.is_trashed
       FROM orders o
       JOIN users u ON o.customer_id = u.id
       LEFT JOIN picking_tasks pt ON o.id = pt.order_id
       LEFT JOIN packing_tasks pkt ON o.id = pkt.order_id
+      LEFT JOIN order_hardware_state ohs ON o.id = ohs.order_id
       WHERE o.status NOT IN ('CANCELLED')
-      ORDER BY o.created_at ASC
+      ORDER BY o.created_at DESC
     `);
 
+    const activeOrderIds = orders
+      .filter(o => o.status !== 'DISPATCHED' && o.status !== 'DELIVERED')
+      .map(o => o.id);
+
+    const itemsByOrderId = new Map<string, any[]>();
+    if (activeOrderIds.length > 0) {
+      const placeholders = activeOrderIds.map(() => '?').join(',');
+      const allItems = query(
+        `
+        SELECT oi.*, p.name, p.image_url, p.warehouse_rack_location, p.weight_grams
+        FROM order_items oi
+        JOIN products p ON oi.product_id = p.id
+        WHERE oi.order_id IN (${placeholders})
+      `,
+        activeOrderIds
+      );
+      for (const item of allItems) {
+        const list = itemsByOrderId.get(item.order_id) || [];
+        list.push(item);
+        itemsByOrderId.set(item.order_id, list);
+      }
+    }
+
+    const enrichedOrders = orders.map(o => ({
+      ...o,
+      items: itemsByOrderId.get(o.id) || [],
+      hardware: o.qr_code_data || o.ir1_detected || o.camera_scanned || o.ir3_detected || o.robo_sorted
+        ? {
+            order_id: o.id,
+            qr_code_data: o.qr_code_data || null,
+            ir1_detected: o.ir1_detected || 0,
+            ir1_at: o.ir1_at || null,
+            camera_scanned: o.camera_scanned || 0,
+            qr_verified: o.qr_verified || 0,
+            scanned_qr_text: o.scanned_qr_text || null,
+            camera_at: o.camera_at || null,
+            ir3_detected: o.ir3_detected || 0,
+            ir3_at: o.ir3_at || null,
+            robo_sorted: o.robo_sorted || 0,
+            robo_at: o.robo_at || null,
+            is_trashed: o.is_trashed || 0
+          }
+        : null
+    }));
+
     const queue = {
-      newOrders: orders.filter(o => o.status === 'CONFIRMED'),
-      picking: orders.filter(o => o.status === 'PICKING'),
-      packing: orders.filter(o => o.status === 'PICKED' || o.status === 'PACKING'),
-      ready: orders.filter(o => o.status === 'PACKED'),
-      conveyor: orders.filter(o => ['ON_CONVEYOR', 'CONVEYOR_QUEUED', 'DETECTED', 'SORTING', 'SORTED'].includes(o.status)),
-      dispatched: orders.filter(o => o.status === 'DISPATCHED' || o.status === 'DELIVERED')
+      newOrders: enrichedOrders.filter(o => o.status === 'CONFIRMED'),
+      picking: enrichedOrders.filter(o => o.status === 'PICKING'),
+      packing: enrichedOrders.filter(o => o.status === 'PICKED' || o.status === 'PACKING'),
+      ready: enrichedOrders.filter(o => o.status === 'PACKED'),
+      conveyor: enrichedOrders.filter(o => ['ON_CONVEYOR', 'CONVEYOR_QUEUED', 'DETECTED', 'SORTING', 'SORTED'].includes(o.status)),
+      dispatched: enrichedOrders.filter(o => o.status === 'DISPATCHED' || o.status === 'DELIVERED')
     };
 
     return res.json(queue);
@@ -1158,19 +1291,133 @@ export function createApiRouter(io: SocketIOServer) {
   });
 
   router.post('/warehouse/conveyor/control', requireStaff, (req: Request, res: Response) => {
-    const { action } = req.body;
+    const action = String(req.body.action || '').toLowerCase();
     if (action === 'start') startConveyor();
     else if (action === 'stop') stopConveyor();
     else if (action === 'pause') pauseConveyor();
     else if (action === 'emergency_stop') emergencyStop();
 
-    return res.json({ success: true, machineState: getMachineState() });
+    const state = getMachineState();
+    return res.json({ ...state, success: true, machineState: state });
   });
 
   router.post(['/warehouse/debug/fault', '/warehouse/conveyor/simulate-fault'], requireStaff, (req: Request, res: Response) => {
-    const { target } = req.body;
+    const target = req.body.target || req.body.faultType;
     simulateFault(target);
-    return res.json({ success: true, machineState: getMachineState() });
+    const state = getMachineState();
+    return res.json({ ...state, success: true, machineState: state });
+  });
+
+  // ==========================================
+  // ESP32 & HARDWARE PIPELINE ENDPOINTS
+  // ==========================================
+  router.get('/hardware/state', requireStaffOrDevice, (_req: Request, res: Response) => {
+    const state = getMachineState();
+    const activeHw = state.activeOrderId ? ensureOrderHardwareRecord(state.activeOrderId) : null;
+    return res.json({
+      ...state,
+      activeOrderHardware: activeHw,
+      trashCount: getTrashCount()
+    });
+  });
+
+  router.post('/hardware/heartbeat', requireStaffOrDevice, (req: Request, res: Response) => {
+    const { rssi, ip, firmwareVersion } = req.body || {};
+    machineState.esp32 = 'ONLINE';
+    machineState.wifi = 'CONNECTED';
+    io.emit('machine:status', getMachineState());
+    return res.json({
+      ok: true,
+      serverTime: new Date().toISOString(),
+      rssi: rssi ?? null,
+      ip: ip ?? null,
+      firmwareVersion: firmwareVersion ?? null,
+      pendingCommand: machineState.pendingCommand,
+      conveyor: machineState.conveyor
+    });
+  });
+
+  router.get('/hardware/orders/active', requireStaffOrDevice, (_req: Request, res: Response) => {
+    const orders = query(`
+      SELECT o.id, o.destination_city, o.status, o.assigned_bin, o.created_at,
+             (SELECT p.name FROM order_items oi JOIN products p ON oi.product_id = p.id WHERE oi.order_id = o.id LIMIT 1) as item_name
+      FROM orders o
+      WHERE o.status IN ('CONFIRMED', 'PICKING', 'PICKED', 'PACKED', 'ON_CONVEYOR', 'DETECTED', 'SORTING')
+      ORDER BY o.created_at DESC
+      LIMIT 20
+    `);
+    const destinations = query<{ city: string; bin_label: string }>('SELECT city, bin_label FROM destinations');
+    const enriched = orders.map((o: any) => {
+      const hw = ensureOrderHardwareRecord(o.id);
+      const binLabel = o.assigned_bin || resolveDestinationBin(o.destination_city, destinations);
+      const servoAngle = getServoAngleForBin(binLabel, destinations);
+      return {
+        ...o,
+        assigned_bin: binLabel,
+        servo_angle: servoAngle,
+        qr_code_data: hw?.qr_code_data || buildOrderQrPayload({
+          orderId: o.id,
+          itemName: o.item_name || '12V 1A SMPS',
+          destinationCity: o.destination_city,
+          binLabel
+        }),
+        hardware: hw
+      };
+    });
+    return res.json({ orders: enriched, trashCount: getTrashCount() });
+  });
+
+  router.post('/hardware/ir1', requireStaffOrDevice, (req: Request, res: Response) => {
+    const { orderId, detected = true } = req.body || {};
+    if (!detected) {
+      machineState.ir1Sensor = 'IDLE';
+      machineState.sensor = 'IDLE';
+      io.emit('machine:status', getMachineState());
+      return res.json({ success: true, detected: false, machineState: getMachineState() });
+    }
+    const result = triggerIr1Sensor(orderId);
+    if (!result.success) {
+      return res.status(404).json(result);
+    }
+    return res.json(result);
+  });
+
+  router.post('/hardware/camera/scan', requireStaffOrDevice, (req: Request, res: Response) => {
+    const { qrData, orderId } = req.body || {};
+    const result = processCameraQrScan(qrData, orderId);
+    if (!result.success) {
+      return res.status(400).json(result);
+    }
+    return res.json(result);
+  });
+
+  router.post('/hardware/ir3', requireStaffOrDevice, async (req: Request, res: Response) => {
+    const { orderId, detected = true, autoSort = true } = req.body || {};
+    if (!detected) {
+      machineState.ir3Sensor = 'IDLE';
+      machineState.sensor = 'IDLE';
+      io.emit('machine:status', getMachineState());
+      return res.json({ success: true, detected: false, machineState: getMachineState() });
+    }
+    const result = await triggerIr3Sensor(orderId, autoSort !== false);
+    if (!result.success) {
+      return res.status(400).json(result);
+    }
+    return res.json(result);
+  });
+
+  router.post('/hardware/robot/sort', requireStaffOrDevice, async (req: Request, res: Response) => {
+    const { orderId, bin, result = 'SUCCESS' } = req.body || {};
+    const sortRes = await executeRobotSort(orderId, bin, result, 150);
+    if (!sortRes.success) {
+      return res.status(400).json(sortRes);
+    }
+    return res.json(sortRes);
+  });
+
+  router.get('/hardware/trash', requireStaffOrDevice, (_req: Request, res: Response) => {
+    const logs = query('SELECT * FROM trash_logs ORDER BY detected_at DESC LIMIT 50');
+    return res.json({ trashCount: getTrashCount(), logs });
   });
 
   router.get(['/warehouse/bins', '/warehouse/destinations', '/admin/destinations'], (_req: Request, res: Response) => {

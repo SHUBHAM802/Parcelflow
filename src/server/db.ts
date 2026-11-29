@@ -11,6 +11,31 @@ const DB_FILE = path.join(process.cwd(), 'parcelflow.sqlite');
 function applyPragmasAndIndexes(db: Database) {
   db.run("PRAGMA foreign_keys = ON;");
   db.run(`
+    CREATE TABLE IF NOT EXISTS order_hardware_state (
+      order_id TEXT PRIMARY KEY REFERENCES orders(id),
+      qr_code_data TEXT,
+      ir1_detected INTEGER DEFAULT 0,
+      ir1_at TEXT,
+      camera_scanned INTEGER DEFAULT 0,
+      qr_verified INTEGER DEFAULT 0,
+      scanned_qr_text TEXT,
+      camera_at TEXT,
+      ir3_detected INTEGER DEFAULT 0,
+      ir3_at TEXT,
+      robo_sorted INTEGER DEFAULT 0,
+      robo_at TEXT,
+      is_trashed INTEGER DEFAULT 0,
+      updated_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS trash_logs (
+      id TEXT PRIMARY KEY,
+      order_id TEXT,
+      reason TEXT NOT NULL,
+      assigned_bin TEXT DEFAULT 'BOX D',
+      detected_at TEXT DEFAULT (datetime('now'))
+    );
+
     CREATE INDEX IF NOT EXISTS idx_orders_customer_id ON orders(customer_id);
     CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
     CREATE INDEX IF NOT EXISTS idx_orders_created_at ON orders(created_at);
@@ -57,6 +82,13 @@ export async function getDb(): Promise<Database> {
       dbInstance.run("UPDATE users SET email = 'rahul@parcelflow.com' WHERE email = 'rahul@parcelflow.demo'");
       dbInstance.run("UPDATE users SET email = 'operator@parcelflow.com' WHERE email = 'operator@parcelflow.demo'");
       dbInstance.run("UPDATE users SET email = 'admin@parcelflow.com' WHERE email = 'admin@parcelflow.demo'");
+      dbInstance.run("UPDATE products SET name = '12V 1A SMPS' WHERE id = 'prod-smps' AND name = '12V SMPS'");
+      dbInstance.run(
+        "UPDATE products SET image_url = ? WHERE id = 'prod-esp32' AND image_url LIKE '%unsplash.com/photo-1603732551681%'",
+        [
+          "data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 400 400'%3E%3Crect width='400' height='400' fill='%230f172a'/%3E%3Crect x='95' y='65' width='210' height='270' rx='18' fill='%231e293b' stroke='%2314b8a6' stroke-width='4'/%3E%3Crect x='135' y='95' width='130' height='95' rx='8' fill='%2394a3b8'/%3E%3Ctext x='200' y='150' text-anchor='middle' font-family='monospace' font-size='22' font-weight='bold' fill='%230f172a'%3EESP-WROOM%3C/text%3E%3Crect x='155' y='215' width='90' height='45' rx='6' fill='%230f766e'/%3E%3Ctext x='200' y='244' text-anchor='middle' font-family='monospace' font-size='18' font-weight='bold' fill='%23ffffff'%3EESP 32%3C/text%3E%3Ccircle cx='120' cy='90' r='7' fill='%23f59e0b'/%3E%3Ccircle cx='280' cy='90' r='7' fill='%23f59e0b'/%3E%3Ccircle cx='120' cy='310' r='7' fill='%23f59e0b'/%3E%3Ccircle cx='280' cy='310' r='7' fill='%23f59e0b'/%3E%3C/svg%3E"
+        ]
+      );
       applyPragmasAndIndexes(dbInstance);
       migrateUserPasswords(dbInstance);
       saveDb();

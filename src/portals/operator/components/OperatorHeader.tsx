@@ -36,23 +36,23 @@ export const OperatorHeader: React.FC<OperatorHeaderProps> = ({ machineState, on
           <StatusDotPill
             label="ESP32"
             state={machineState.esp32 === 'ONLINE' ? 'online' : 'offline'}
-            className="bg-zinc-800 border-zinc-700 text-zinc-200"
+            dark
           />
           <StatusDotPill
             label="Wi-Fi"
             state={machineState.wifi === 'CONNECTED' ? 'online' : 'offline'}
-            className="bg-zinc-800 border-zinc-700 text-zinc-200"
+            dark
           />
           <StatusDotPill
             label="Camera"
             state="online"
             detail={`${machineState.cameraFps} FPS`}
-            className="bg-zinc-800 border-zinc-700 text-zinc-200"
+            dark
           />
           <StatusDotPill
             label="IR Sensor"
             state={machineState.sensor === 'ACTIVE' ? 'active' : 'idle'}
-            className="bg-zinc-800 border-zinc-700 text-zinc-200"
+            dark
           />
           <StatusDotPill
             label="Robot Arm"
@@ -63,7 +63,7 @@ export const OperatorHeader: React.FC<OperatorHeaderProps> = ({ machineState, on
                 ? 'busy'
                 : 'ready'
             }
-            className="bg-zinc-800 border-zinc-700 text-zinc-200"
+            dark
           />
         </div>
 

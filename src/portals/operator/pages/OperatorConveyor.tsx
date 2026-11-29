@@ -242,15 +242,29 @@ export const OperatorConveyor: React.FC<OperatorConveyorProps> = ({
                 {/* Rollers */}
                 <div className="absolute inset-0 bg-[repeating-linear-gradient(90deg,transparent,transparent_24px,rgba(255,255,255,0.04)_24px,rgba(255,255,255,0.04)_26px)] animate-pulse" />
 
-                {/* Laser line */}
-                <div className="absolute left-[45%] top-0 bottom-0 w-0.5 bg-red-500 shadow-[0_0_12px_rgba(239,68,68,1)] z-10">
-                  <span className="absolute -top-4 -left-6 text-[9px] bg-red-950 text-red-400 px-1 rounded font-mono">
-                    IR LASER
+                {/* IR Sensor 1 */}
+                <div className={`absolute left-[22%] top-0 bottom-0 w-0.5 z-10 ${machineState.ir1Sensor === 'ACTIVE' ? 'bg-emerald-400 shadow-[0_0_12px_rgba(52,211,153,1)]' : 'bg-red-500/80 shadow-[0_0_10px_rgba(239,68,68,0.8)]'}`}>
+                  <span className="absolute -top-4 -left-4 text-[9px] bg-red-950 text-red-300 px-1 rounded font-mono whitespace-nowrap">
+                    IR-1
+                  </span>
+                </div>
+
+                {/* Camera QR Zone */}
+                <div className={`absolute left-[44%] top-0 bottom-0 w-0.5 z-10 ${machineState.cameraStatus === 'VERIFIED' ? 'bg-emerald-400 shadow-[0_0_12px_rgba(52,211,153,1)]' : machineState.cameraStatus === 'NO_QR_ALERT' ? 'bg-red-500' : 'bg-amber-400/80'}`}>
+                  <span className="absolute -top-4 -left-6 text-[9px] bg-zinc-900 text-amber-300 px-1 rounded font-mono whitespace-nowrap border border-amber-500/40">
+                    CAM QR
+                  </span>
+                </div>
+
+                {/* IR Sensor 3 */}
+                <div className={`absolute left-[60%] top-0 bottom-0 w-0.5 z-10 ${machineState.ir3Sensor === 'ACTIVE' ? 'bg-emerald-400 shadow-[0_0_12px_rgba(52,211,153,1)]' : 'bg-red-500/80 shadow-[0_0_10px_rgba(239,68,68,0.8)]'}`}>
+                  <span className="absolute -top-4 -left-4 text-[9px] bg-red-950 text-red-300 px-1 rounded font-mono whitespace-nowrap">
+                    IR-3
                   </span>
                 </div>
 
                 {/* Robotic Arm Representation */}
-                <div className="absolute left-[70%] top-2 bottom-2 w-16 bg-teal-950/80 border border-teal-600 rounded flex flex-col items-center justify-center z-10 text-[9px] font-mono text-teal-300">
+                <div className="absolute left-[74%] top-2 bottom-2 w-16 bg-teal-950/80 border border-teal-600 rounded flex flex-col items-center justify-center z-10 text-[9px] font-mono text-teal-300">
                   <Bot className="w-5 h-5 text-teal-400 mb-1 animate-bounce" />
                   <span>ARM {machineState.robot}</span>
                 </div>
@@ -284,11 +298,14 @@ export const OperatorConveyor: React.FC<OperatorConveyorProps> = ({
               </div>
 
               {/* Real-time OSD Telemetry Banner */}
-              <div className="absolute bottom-3 left-4 right-4 flex items-center justify-between text-[11px] font-mono text-zinc-400 bg-black/70 backdrop-blur-md px-3 py-1.5 rounded-lg border border-zinc-800">
-                <span>MOTOR: {isRunning ? `${machineState.motorRpm} RPM` : '0 RPM (STOPPED)'}</span>
-                <span>IR: {machineState.sensor}</span>
+              <div className="absolute bottom-3 left-4 right-4 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-zinc-400 bg-black/70 backdrop-blur-md px-3 py-1.5 rounded-lg border border-zinc-800">
+                <span>MOTOR: {isRunning ? `${machineState.motorRpm} RPM` : '0 RPM'}</span>
+                <span>IR1: {machineState.ir1Sensor || 'IDLE'}</span>
+                <span>QR: {machineState.cameraStatus || 'IDLE'}</span>
+                <span>IR3: {machineState.ir3Sensor || 'IDLE'}</span>
                 <span>ROBOT: {machineState.robot}</span>
                 <span>BIN: {machineState.activeOrderBin || 'NONE'}</span>
+                <span className="text-red-400">TRASH: {machineState.trashCount ?? 0}</span>
               </div>
             </div>
           </div>
