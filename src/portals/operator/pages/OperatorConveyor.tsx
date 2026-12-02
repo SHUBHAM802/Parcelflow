@@ -5,8 +5,9 @@ import { useToast } from '../../../shared/store/toastContext';
 import { Button } from '../../../shared/components/Button';
 import { StatusPill } from '../../../shared/components/StatusPill';
 import { BarcodeScanner } from '../components/BarcodeScanner';
+import { LiveParcelChecklist } from '../components/LiveParcelChecklist';
 import { PipelineSnapshot, DeviceHeartbeatRecord } from '../../../shared/events';
-import { HardwareCommand, MachineState, PipelineFault, ScanEvent } from '../../../types';
+import { DestinationVerificationState, HardwareCommand, MachineState, ParcelProgressReport, PipelineFault, ScanEvent } from '../../../types';
 import {
   Play,
   Square,
@@ -37,20 +38,35 @@ import {
 interface OperatorConveyorProps {
   machineState: MachineState;
   onMachineStateChange?: (state: MachineState) => void;
+  initialSnapshot?: PipelineSnapshot | null;
+  onSnapshotChange?: (snapshot: PipelineSnapshot) => void;
+  onCameraStatusSynced?: (camera: import('../../../shared/events').CameraStatusSnapshot) => void;
 }
 
 const enableDemoHelpers = (import.meta as any).env?.VITE_ENABLE_DEMO_HELPERS === 'true';
 
 export const OperatorConveyor: React.FC<OperatorConveyorProps> = ({
   machineState,
-  onMachineStateChange
+  onMachineStateChange,
+  initialSnapshot,
+  onSnapshotChange,
+  onCameraStatusSynced
 }) => {
   const { showToast } = useToast();
 
   // Unified pipeline snapshot state
-  const [snapshot, setSnapshot] = useState<PipelineSnapshot | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [snapshot, setSnapshot] = useState<PipelineSnapshot | null>(initialSnapshot || null);
+  const [progress, setProgress] = useState<ParcelProgressReport | null>(null);
+  const [verificationState, setVerificationState] = useState<DestinationVerificationState | null>(null);
+  const [loading, setLoading] = useState<boolean>(!initialSnapshot);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialSnapshot) {
+      setSnapshot(initialSnapshot);
+      setLoading(false);
+    }
+  }, [initialSnapshot]);
 
   // E-Stop confirmation modal
   const [showResetConfirm, setShowResetConfirm] = useState<boolean>(false);
@@ -71,6 +87,7 @@ export const OperatorConveyor: React.FC<OperatorConveyorProps> = ({
     try {
       const data = await apiFetch<PipelineSnapshot>('/operator/pipeline/state');
       setSnapshot(data);
+      if (onSnapshotChange) onSnapshotChange(data);
       setError(null);
       if (onMachineStateChange) {
         onMachineStateChange({
@@ -89,7 +106,24 @@ export const OperatorConveyor: React.FC<OperatorConveyorProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [machineState, onMachineStateChange]);
+  }, [machineState, onMachineStateChange, onSnapshotChange]);
+
+  const fetchProgress = useCallback(async () => {
+    try {
+      const [report, verif] = await Promise.all([
+        apiFetch<ParcelProgressReport>('/operator/pipeline/progress').catch(() => null),
+        apiFetch<DestinationVerificationState>('/operator/labels/verification').catch(() => null)
+      ]);
+      if (report && Array.isArray(report.steps)) {
+        setProgress(report);
+      }
+      if (verif && Array.isArray(verif.labels)) {
+        setVerificationState(verif);
+      }
+    } catch {
+      // Preserve last valid checklist snapshot if offline
+    }
+  }, []);
 
   const fetchReadyOrders = useCallback(async () => {
     try {
@@ -106,6 +140,7 @@ export const OperatorConveyor: React.FC<OperatorConveyorProps> = ({
 
   useEffect(() => {
     fetchSnapshot();
+    fetchProgress();
     fetchReadyOrders();
 
     const socket = getSocket();
@@ -113,10 +148,12 @@ export const OperatorConveyor: React.FC<OperatorConveyorProps> = ({
     // Listen to real pipeline events
     const handleSnapshotUpdate = () => {
       fetchSnapshot();
+      fetchProgress();
     };
 
     const handleScanResult = (res: any) => {
       fetchSnapshot();
+      fetchProgress();
       fetchReadyOrders();
       if (res.result === 'ACCEPTED') {
         showToast(`Scan ACCEPTED: Parcel ${res.parcelId} routing to ${res.bin?.label || 'Target Bin'}`, 'success');
@@ -139,18 +176,29 @@ export const OperatorConveyor: React.FC<OperatorConveyorProps> = ({
 
     const handleFaultCreated = (fault: PipelineFault) => {
       fetchSnapshot();
+      fetchProgress();
       showToast(`HARDWARE FAULT: ${fault.type} - ${fault.detail || 'Action required'}`, 'error');
     };
 
     const handleFaultAcked = () => {
       fetchSnapshot();
+      fetchProgress();
       showToast('Fault acknowledged by operator', 'info');
     };
 
     const handleSortingCompleted = (data: any) => {
       fetchSnapshot();
+      fetchProgress();
       fetchReadyOrders();
       showToast(`Robotic Sort Complete: Placed in ${data.bin} (${data.durationMs}ms)`, 'success');
+    };
+
+    const handleVerificationUpdated = (nextVerif: DestinationVerificationState) => {
+      if (nextVerif && Array.isArray(nextVerif.labels)) {
+        setVerificationState(nextVerif);
+      } else {
+        fetchProgress();
+      }
     };
 
     socket.on('pipeline:state', handleSnapshotUpdate);
@@ -161,11 +209,20 @@ export const OperatorConveyor: React.FC<OperatorConveyorProps> = ({
     socket.on('sorting:completed', handleSortingCompleted);
     socket.on('device:heartbeat', handleSnapshotUpdate);
     socket.on('parcel:at_pick_point', handleSnapshotUpdate);
+    socket.on('order:created', handleSnapshotUpdate);
+    socket.on('order:status:changed', handleSnapshotUpdate);
+    socket.on('order:status_changed', handleSnapshotUpdate);
+    socket.on('sensor:triggered', handleSnapshotUpdate);
+    socket.on('command:updated', handleSnapshotUpdate);
+    socket.on('disposal:recorded', handleSnapshotUpdate);
+    socket.on('warehouse:queue_updated', handleSnapshotUpdate);
+    socket.on('label:verification_updated', handleVerificationUpdated);
 
     // Periodic polling as fallback only when tab is visible
     const interval = setInterval(() => {
       if (document.visibilityState === 'visible') {
         fetchSnapshot();
+        fetchProgress();
       }
     }, 4000);
 
@@ -178,9 +235,17 @@ export const OperatorConveyor: React.FC<OperatorConveyorProps> = ({
       socket.off('sorting:completed', handleSortingCompleted);
       socket.off('device:heartbeat', handleSnapshotUpdate);
       socket.off('parcel:at_pick_point', handleSnapshotUpdate);
+      socket.off('order:created', handleSnapshotUpdate);
+      socket.off('order:status:changed', handleSnapshotUpdate);
+      socket.off('order:status_changed', handleSnapshotUpdate);
+      socket.off('sensor:triggered', handleSnapshotUpdate);
+      socket.off('command:updated', handleSnapshotUpdate);
+      socket.off('disposal:recorded', handleSnapshotUpdate);
+      socket.off('warehouse:queue_updated', handleSnapshotUpdate);
+      socket.off('label:verification_updated', handleVerificationUpdated);
       clearInterval(interval);
     };
-  }, [fetchSnapshot, fetchReadyOrders, showToast]);
+  }, [fetchSnapshot, fetchProgress, fetchReadyOrders, showToast]);
 
   // Conveyor Control Actions
   const handleConveyorAction = async (action: 'START' | 'STOP' | 'PAUSE' | 'RESUME') => {
@@ -259,15 +324,11 @@ export const OperatorConveyor: React.FC<OperatorConveyorProps> = ({
   // Simulator helper events
   const handleSimTriggerIr = async (sensorId: 'IR1' | 'IR2') => {
     try {
-      await apiFetch('/hardware/ir-event', {
+      await apiFetch('/operator/simulator/ir-event', {
         method: 'POST',
-        headers: { 'X-Device-Token': 'parcelflow-hardware-device-token-secret-2026' },
         body: JSON.stringify({
-          deviceId: 'conveyor-esp32',
           sensorId,
-          state: 'TRIGGERED',
-          seq: Date.now() % 100000,
-          ts: Date.now()
+          state: 'TRIGGERED'
         })
       });
       showToast(`[SIMULATOR] Injected ${sensorId} TRIGGERED event`, 'info');
@@ -288,10 +349,9 @@ export const OperatorConveyor: React.FC<OperatorConveyorProps> = ({
       return;
     }
     try {
-      await apiFetch(`/hardware/commands/${activeCmd.id}/complete`, {
+      await apiFetch('/operator/simulator/complete-arm', {
         method: 'POST',
-        headers: { 'X-Device-Token': 'parcelflow-hardware-device-token-secret-2026' },
-        body: JSON.stringify({ durationMs: 2100 })
+        body: JSON.stringify({ commandId: activeCmd.id, durationMs: 2100 })
       });
       showToast(`[SIMULATOR] Completed arm command ${activeCmd.id.slice(0, 8)}`, 'success');
       fetchSnapshot();
@@ -338,7 +398,7 @@ export const OperatorConveyor: React.FC<OperatorConveyorProps> = ({
       {/* ──────────────────────────────────────────────────────────── */}
       {/* ROW 0: HARDWARE TELEMETRY STATUS BAR & E-STOP BUTTON        */}
       {/* ──────────────────────────────────────────────────────────── */}
-      <div className="bg-white border border-zinc-200/90 rounded-2xl p-4 shadow-xs flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+      <div className="bg-white border border-stone-200 rounded-lg p-4 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
         {/* Device Health Chips */}
         <div className="flex items-center gap-2.5 flex-wrap">
           {/* Mode Badge (honest simulator vs live) */}
@@ -441,7 +501,7 @@ export const OperatorConveyor: React.FC<OperatorConveyorProps> = ({
         <div
           role="alert"
           aria-live="polite"
-          className="p-4 rounded-2xl bg-red-50 border-2 border-red-300 text-red-950 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 shadow-md"
+          className="p-4 rounded-lg bg-red-50 border border-red-300 text-red-950 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3"
         >
           <div className="flex items-center gap-3">
             <ShieldAlert className="w-6 h-6 text-red-600 shrink-0" />
@@ -476,16 +536,57 @@ export const OperatorConveyor: React.FC<OperatorConveyorProps> = ({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Left Column (7/12 ~ 58-62%): Real Browser Camera Panel */}
         <div className="lg:col-span-7 space-y-4">
-          <div className="bg-white border border-zinc-200/90 rounded-2xl p-5 shadow-xs">
+          <div className="bg-white border border-stone-200 rounded-lg p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-stone-100 text-xs">
+              <label htmlFor="conveyor-active-verif-order" className="font-semibold text-zinc-700">
+                Active Parcel / Order to Verify:
+              </label>
+              <select
+                id="conveyor-active-verif-order"
+                value={verificationState?.activeOrder?.id || ''}
+                onChange={e => {
+                  const nextId = e.target.value;
+                  if (!nextId) return;
+                  apiFetch<DestinationVerificationState>('/operator/labels/active-order', {
+                    method: 'POST',
+                    body: JSON.stringify({ orderId: nextId })
+                  })
+                    .then(res => {
+                      if (res && Array.isArray(res.labels)) setVerificationState(res);
+                    })
+                    .catch(err => showToast(err.message || 'Failed to select active order', 'error'));
+                }}
+                className="h-8 px-2.5 bg-stone-50 border border-stone-300 rounded-lg font-mono text-xs text-zinc-900 max-w-full"
+              >
+                {(!verificationState?.candidateOrders || verificationState.candidateOrders.length === 0) ? (
+                  <option value="">No active orders</option>
+                ) : (
+                  verificationState.candidateOrders.map(ord => (
+                    <option key={ord.id} value={ord.id}>
+                      {ord.id} &bull; {ord.destination_city} ({ord.expectedCode || 'UNROUTABLE'})
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
             <BarcodeScanner
-              onScanResult={(res) => {
+              activeOrderId={verificationState?.activeOrder?.id || null}
+              expectedDestination={verificationState?.activeOrder?.expectedDestination || null}
+              expectedCode={verificationState?.activeOrder?.expectedCode || null}
+              onScanResult={() => {
                 fetchSnapshot();
+                fetchProgress();
+              }}
+              reportedCameraStatus={snapshot?.camera}
+              onCameraStatusSynced={(cam) => {
+                setSnapshot(prev => (prev ? { ...prev, camera: cam } : prev));
+                if (onCameraStatusSynced) onCameraStatusSynced(cam);
               }}
             />
           </div>
 
           {/* Quick Infeed Drop-bar */}
-          <div className="bg-white border border-zinc-200/90 rounded-2xl p-4 shadow-xs flex flex-col sm:flex-row items-center justify-between gap-4">
+          <div className="bg-white border border-stone-200 rounded-lg p-4 flex flex-col sm:flex-row items-center justify-between gap-4">
             <div className="flex items-center gap-3 w-full sm:w-auto">
               <span className="text-xs font-semibold text-zinc-700 whitespace-nowrap">
                 Infeed Packed Parcel:
@@ -523,7 +624,7 @@ export const OperatorConveyor: React.FC<OperatorConveyorProps> = ({
         {/* Right Column (5/12 ~ 38%): Current Parcel Card + Real Pipeline Stepper */}
         <div className="lg:col-span-5 space-y-6">
           {/* 1. Current Parcel in Flight */}
-          <div className="bg-white border border-zinc-200/90 rounded-2xl p-5 shadow-xs space-y-3">
+          <div className="bg-white border border-stone-200 rounded-lg p-5 space-y-3">
             <div className="flex items-center justify-between pb-2 border-b border-zinc-100">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500">
                 Active Parcel in Pipeline
@@ -558,6 +659,9 @@ export const OperatorConveyor: React.FC<OperatorConveyorProps> = ({
                   <div>
                     <span className="text-[10px] text-zinc-400 block">ORDER ID</span>
                     <span className="font-mono font-semibold text-zinc-800">{snapshot.currentParcel.order_id}</span>
+                    {snapshot.currentParcel.primary_sku && (
+                      <span className="text-[10px] font-mono text-zinc-500 block">{snapshot.currentParcel.primary_sku}</span>
+                    )}
                   </div>
                   <div>
                     <span className="text-[10px] text-zinc-400 block">DESTINATION CITY</span>
@@ -581,90 +685,18 @@ export const OperatorConveyor: React.FC<OperatorConveyorProps> = ({
             )}
           </div>
 
-          {/* 2. Real Pipeline Stepper (bound to actual event milestones) */}
-          <div className="bg-white border border-zinc-200/90 rounded-2xl p-5 shadow-xs space-y-3">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500 pb-2 border-b border-zinc-100">
-              Pipeline Milestones
-            </h3>
-
-            <div className="space-y-3 pt-1">
-              {[
-                {
-                  key: 'LABELED',
-                  label: 'Label Printed',
-                  desc: 'QR label applied to carton',
-                  done: !!snapshot?.currentParcel,
-                  active: false
-                },
-                {
-                  key: 'ON_BELT',
-                  label: 'On Conveyor Belt',
-                  desc: 'Infeed sensor engaged',
-                  done: !!snapshot?.currentParcel,
-                  active: snapshot?.currentParcel?.status === 'LABELED'
-                },
-                {
-                  key: 'SCANNED',
-                  label: 'QR Scanned & Verified',
-                  desc: 'Cryptographic MAC validated',
-                  done: ['SCANNED', 'AT_PICK_POINT', 'SORTING', 'SORTED'].includes(snapshot?.currentParcel?.status || ''),
-                  active: snapshot?.currentParcel?.status === 'SCANNED'
-                },
-                {
-                  key: 'AT_PICK_POINT',
-                  label: 'At Pick Point (IR2)',
-                  desc: 'Detected by IR2 beam',
-                  done: ['AT_PICK_POINT', 'SORTING', 'SORTED'].includes(snapshot?.currentParcel?.status || ''),
-                  active: snapshot?.currentParcel?.status === 'AT_PICK_POINT'
-                },
-                {
-                  key: 'SORTING',
-                  label: 'Robotic Arm Sorting',
-                  desc: '4-DOF arm actuated to bin',
-                  done: snapshot?.currentParcel?.status === 'SORTED',
-                  active: snapshot?.currentParcel?.status === 'SORTING'
-                },
-                {
-                  key: 'SORTED',
-                  label: 'Sorted & Dispatched',
-                  desc: 'Bin parcel count incremented',
-                  done: snapshot?.currentParcel?.status === 'SORTED',
-                  active: false
-                }
-              ].map((step, idx, arr) => (
-                <div key={step.key} className="flex items-start gap-3 text-xs">
-                  <div className="flex flex-col items-center">
-                    <div className={`w-5 h-5 rounded-full flex items-center justify-center font-mono text-[10px] font-bold ${
-                      step.done
-                        ? 'bg-teal-600 text-white'
-                        : step.active
-                        ? 'bg-teal-100 text-teal-800 ring-4 ring-teal-200 animate-pulse'
-                        : 'bg-zinc-100 text-zinc-400 border border-zinc-200'
-                    }`}>
-                      {step.done ? '✓' : idx + 1}
-                    </div>
-                    {idx < arr.length - 1 && (
-                      <div className={`w-0.5 h-6 ${step.done ? 'bg-teal-600' : 'bg-zinc-200'}`} />
-                    )}
-                  </div>
-
-                  <div className="flex-1 pb-1">
-                    <div className={`font-semibold ${step.done ? 'text-zinc-900' : step.active ? 'text-teal-700 font-bold' : 'text-zinc-400'}`}>
-                      {step.label}
-                    </div>
-                    <div className="text-[11px] text-zinc-500">{step.desc}</div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
+          {/* 2. Live 2-IR Parcel Pipeline Checklist & QR Verification Card */}
+          <LiveParcelChecklist
+            progress={progress}
+            title="Pipeline Milestones & 2-IR Checklist"
+          />
         </div>
       </div>
 
       {/* ──────────────────────────────────────────────────────────── */}
       {/* ROW 2: DIGITAL TWIN (CLEAN SVG, DRIVEN ONLY BY REAL EVENTS)  */}
       {/* ──────────────────────────────────────────────────────────── */}
-      <div className="bg-zinc-950 text-white border border-zinc-800 rounded-2xl p-6 shadow-xl space-y-4 overflow-hidden">
+      <div className="bg-zinc-950 text-white border border-zinc-800 rounded-lg p-6 space-y-4 overflow-hidden">
         <div className="flex items-center justify-between pb-3 border-b border-zinc-800/80">
           <div className="flex items-center gap-3">
             <span className="w-2.5 h-2.5 rounded-full bg-teal-500 animate-ping" />
@@ -720,7 +752,7 @@ export const OperatorConveyor: React.FC<OperatorConveyorProps> = ({
               </span>
             </div>
 
-            {/* Robotic Arm Representation (4-DOF Servo) */}
+            {/* Robotic Arm Representation (7-Servo PCA9685) */}
             <div className="absolute left-[68%] -top-4 w-20 h-28 bg-zinc-900 border-2 border-teal-500 rounded-xl flex flex-col items-center justify-center p-2 text-center z-20 shadow-xl">
               <Bot className={`w-6 h-6 text-teal-400 mb-1 ${snapshot?.robotArm.state === 'BUSY' ? 'animate-bounce' : ''}`} />
               <span className="text-[10px] font-mono font-bold text-teal-300">
@@ -776,7 +808,7 @@ export const OperatorConveyor: React.FC<OperatorConveyorProps> = ({
       {/* ──────────────────────────────────────────────────────────── */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Panel 1: Scan Log */}
-        <div className="bg-white border border-zinc-200/90 rounded-2xl p-5 shadow-xs space-y-4">
+        <div className="bg-white border border-stone-200 rounded-lg p-5 space-y-4">
           <div className="flex items-center justify-between pb-2 border-b border-zinc-100">
             <div>
               <h3 className="text-sm font-bold text-zinc-900">Scan Event Log</h3>
@@ -852,7 +884,7 @@ export const OperatorConveyor: React.FC<OperatorConveyorProps> = ({
         </div>
 
         {/* Panel 2: Command Queue */}
-        <div className="bg-white border border-zinc-200/90 rounded-2xl p-5 shadow-xs space-y-4">
+        <div className="bg-white border border-stone-200 rounded-lg p-5 space-y-4">
           <div className="flex items-center justify-between pb-2 border-b border-zinc-100">
             <div>
               <h3 className="text-sm font-bold text-zinc-900">ESP32 Hardware Command Queue</h3>
@@ -918,7 +950,7 @@ export const OperatorConveyor: React.FC<OperatorConveyorProps> = ({
       {/* ──────────────────────────────────────────────────────────── */}
       {/* ROW 4: CONTROLS & CALIBRATION (COLLAPSIBLE DRAWER)           */}
       {/* ──────────────────────────────────────────────────────────── */}
-      <div className="bg-white border border-zinc-200/90 rounded-2xl shadow-xs overflow-hidden">
+      <div className="bg-white border border-stone-200 rounded-lg overflow-hidden">
         <button
           onClick={() => setControlsExpanded(prev => !prev)}
           className="w-full px-6 py-4 flex items-center justify-between bg-zinc-50 hover:bg-zinc-100/80 transition-colors cursor-pointer text-left"
@@ -1007,7 +1039,7 @@ export const OperatorConveyor: React.FC<OperatorConveyorProps> = ({
       {/* E-Stop Reset Confirmation Modal */}
       {showResetConfirm && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-zinc-200 space-y-4">
+          <div className="bg-white rounded-lg max-w-md w-full p-6 shadow-2xl border border-stone-200 space-y-4">
             <div className="flex items-center gap-3 text-amber-600">
               <AlertTriangle className="w-6 h-6" />
               <h3 className="text-base font-bold text-zinc-900">Confirm Emergency Stop Reset</h3>
@@ -1018,7 +1050,7 @@ export const OperatorConveyor: React.FC<OperatorConveyorProps> = ({
             </p>
 
             <ul className="text-xs text-zinc-700 list-disc list-inside space-y-1 bg-zinc-50 p-3 rounded-lg border border-zinc-200">
-              <li>All personnel are clear of the conveyor and 4-DOF arm</li>
+              <li>All personnel are clear of the conveyor and 7-servo robotic arm</li>
               <li>Any jammed cartons or foreign objects have been removed</li>
               <li>The conveyor belt will remain in <strong>HOLD</strong> until you explicitly press Start</li>
             </ul>

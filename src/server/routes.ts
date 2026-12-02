@@ -25,16 +25,36 @@ import {
   handleIrEvent,
   getDesiredConveyorState,
   setDesiredConveyor,
+  setConveyorSpeedPct,
   getNextCommandForDevice,
   acknowledgeCommand,
   completeCommand,
   failCommand,
   triggerEmergencyStop,
   resetEmergencyStop,
-  getPipelineSnapshot
+  getPipelineSnapshot,
+  getParcelProgressReport,
+  hasConfirmedBoxAtStation,
+  updateCameraStatus,
+  getCameraStatus
 } from './services/hardwareService';
 import { createOrGetLabel, recordLabelPrinted, generateRouteQrPayload } from './services/labelService';
-import { processScan } from './services/scanService';
+import {
+  processScan,
+  recordDisposalEvent,
+  getDestinationVerificationState,
+  setActiveVerificationOrder,
+  setDestinationScanningStatus
+} from './services/scanService';
+import { recordAudit, createSystemAlert, resolveAlertsByDedupeKey, getUnreadAlertCount, nowSqlUtc } from './services/auditService';
+import {
+  CANONICAL_BINS,
+  DISPOSAL_BIN,
+  SORTABLE_DESTINATION_BINS,
+  getCanonicalBinByCode,
+  normalizeCustomerDestination,
+  resolveSortableBinForDestination
+} from '../shared/bins';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { Server as SocketIOServer } from 'socket.io';
 
@@ -545,6 +565,7 @@ export function createApiRouter(io: SocketIOServer) {
   const handleCreateProduct = (req: AuthenticatedRequest, res: Response) => {
     const {
       name,
+      sku,
       category_id,
       categoryName,
       description = '',
@@ -566,6 +587,7 @@ export function createApiRouter(io: SocketIOServer) {
     }
 
     const id = `prod-${Date.now()}`;
+    const productSku = (sku && String(sku).trim()) || `PF-SKU-${id.replace(/^prod-/i, '').toUpperCase()}`;
     const rack = warehouse_rack_location || rackLocation || 'Rack A-01';
     const weight = weight_grams || weightGrams || 500;
     const img = image_url || imageUrl || 'https://images.unsplash.com/photo-1523275335684-37898b6baf30?w=500&q=80';
@@ -592,9 +614,9 @@ export function createApiRouter(io: SocketIOServer) {
 
     transaction(() => {
       run(
-        `INSERT INTO products (id, name, category_id, description, price, discount_percent, image_url, warehouse_rack_location, weight_grams)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [id, name, catId, description, Number(price), Number(discount_percent), img, rack, Number(weight)]
+        `INSERT INTO products (id, sku, name, category_id, description, price, discount_percent, image_url, warehouse_rack_location, weight_grams)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [id, productSku, name, catId, description, Number(price), Number(discount_percent), img, rack, Number(weight)]
       );
 
       run('INSERT INTO inventory (product_id, stock_quantity, low_stock_threshold) VALUES (?, ?, ?)', [
@@ -711,30 +733,41 @@ export function createApiRouter(io: SocketIOServer) {
   router.post(['/cart', '/cart/items'], requireUser, (req: AuthenticatedRequest, res: Response) => {
     const userId = req.user!.id;
     const { productId, quantity = 1 } = req.body;
+    const reqQty = Math.floor(Number(quantity));
 
-    if (!productId || Number(quantity) <= 0) {
+    if (!productId || !Number.isFinite(reqQty) || reqQty <= 0) {
       return res.status(400).json({ error: 'Valid product ID and positive quantity are required' });
     }
 
-    const prod = queryOne('SELECT id FROM products WHERE id = ?', [productId]);
+    const prod = queryOne<{ id: string; name: string }>('SELECT id, name FROM products WHERE id = ?', [productId]);
     if (!prod) {
       return res.status(404).json({ error: 'Product not found' });
     }
+
+    const inv = queryOne<{ stock_quantity: number }>('SELECT stock_quantity FROM inventory WHERE product_id = ?', [productId]);
+    const availableStock = inv?.stock_quantity ?? 0;
 
     const existing = queryOne<{ id: string; quantity: number }>(
       'SELECT id, quantity FROM cart_items WHERE customer_id = ? AND product_id = ?',
       [userId, productId]
     );
 
+    const newTotalQty = (existing?.quantity || 0) + reqQty;
+    if (newTotalQty > availableStock) {
+      return res.status(409).json({
+        error: `Only ${availableStock} unit(s) of "${prod.name}" available in stock`
+      });
+    }
+
     if (existing) {
-      run('UPDATE cart_items SET quantity = quantity + ? WHERE id = ?', [Number(quantity), existing.id]);
+      run('UPDATE cart_items SET quantity = ? WHERE id = ?', [newTotalQty, existing.id]);
     } else {
       const id = `cart-${Date.now()}`;
       run('INSERT INTO cart_items (id, customer_id, product_id, quantity) VALUES (?, ?, ?, ?)', [
         id,
         userId,
         productId,
-        Number(quantity)
+        reqQty
       ]);
     }
 
@@ -745,12 +778,31 @@ export function createApiRouter(io: SocketIOServer) {
     const { id } = req.params;
     const { quantity } = req.body;
     const userId = req.user!.id;
+    const reqQty = Math.floor(Number(quantity));
 
-    if (Number(quantity) <= 0) {
+    if (!Number.isFinite(reqQty) || reqQty <= 0) {
       run('DELETE FROM cart_items WHERE id = ? AND customer_id = ?', [id, userId]);
-    } else {
-      run('UPDATE cart_items SET quantity = ? WHERE id = ? AND customer_id = ?', [Number(quantity), id, userId]);
+      return res.json({ success: true });
     }
+
+    const cartRow = queryOne<{ product_id: string }>(
+      'SELECT product_id FROM cart_items WHERE id = ? AND customer_id = ?',
+      [id, userId]
+    );
+    if (!cartRow) {
+      return res.status(404).json({ error: 'Cart item not found' });
+    }
+
+    const inv = queryOne<{ stock_quantity: number }>(
+      'SELECT stock_quantity FROM inventory WHERE product_id = ?',
+      [cartRow.product_id]
+    );
+    const available = inv?.stock_quantity ?? 0;
+    if (reqQty > available) {
+      return res.status(409).json({ error: `Only ${available} unit(s) available in stock` });
+    }
+
+    run('UPDATE cart_items SET quantity = ? WHERE id = ? AND customer_id = ?', [reqQty, id, userId]);
     return res.json({ success: true });
   });
 
@@ -822,39 +874,106 @@ export function createApiRouter(io: SocketIOServer) {
 
   router.post(['/addresses', '/auth/addresses'], requireUser, (req: AuthenticatedRequest, res: Response) => {
     const userId = req.user!.id;
-    const { label, full_name, phone, line1, line2, city, state, pincode, is_default } = req.body;
+    const {
+      label,
+      full_name,
+      fullName,
+      phone,
+      line1,
+      line2,
+      city,
+      state,
+      pincode,
+      is_default,
+      isDefault
+    } = req.body;
+    const resolvedName = full_name ?? fullName ?? '';
+    const resolvedDefault = is_default ?? isDefault;
 
     if (!line1 || !city || !pincode) {
-      return res.status(400).json({ error: 'Address line, city, and pincode are required' });
+      return res.status(400).json({ error: 'Address line, destination city, and pincode are required' });
+    }
+
+    const normalizedCity = normalizeCustomerDestination(city);
+    if (!normalizedCity) {
+      return res.status(400).json({
+        error: 'Delivery destination must be Maharashtra, Pune, or Delhi'
+      });
     }
 
     const id = `addr-${Date.now()}`;
-    if (is_default) {
+    if (resolvedDefault) {
       run('UPDATE addresses SET is_default = 0 WHERE customer_id = ?', [userId]);
     }
 
     run(
       `INSERT INTO addresses (id, customer_id, label, full_name, phone, line1, line2, city, state, pincode, is_default)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [id, userId, label || 'Home', full_name || '', phone || '', line1, line2 || '', city, state || '', pincode, is_default ? 1 : 0]
+      [
+        id,
+        userId,
+        label || 'Home',
+        resolvedName,
+        phone || '',
+        line1,
+        line2 || '',
+        normalizedCity,
+        state || (normalizedCity === 'Delhi' ? 'Delhi' : 'Maharashtra'),
+        pincode,
+        resolvedDefault ? 1 : 0
+      ]
     );
 
-    return res.json({ id, success: true });
+    const created = queryOne('SELECT * FROM addresses WHERE id = ?', [id]);
+    return res.json({ ...(created || {}), id, success: true });
   });
 
   router.put(['/addresses/:id', '/auth/addresses/:id'], requireUser, (req: AuthenticatedRequest, res: Response) => {
     const { id } = req.params;
-    const { label, full_name, phone, line1, line2, city, state, pincode, is_default } = req.body;
+    const {
+      label,
+      full_name,
+      fullName,
+      phone,
+      line1,
+      line2,
+      city,
+      state,
+      pincode,
+      is_default,
+      isDefault
+    } = req.body;
     const userId = req.user!.id;
+    const resolvedName = full_name ?? fullName ?? '';
+    const resolvedDefault = is_default ?? isDefault;
 
-    if (is_default) {
+    const normalizedCity = normalizeCustomerDestination(city);
+    if (!normalizedCity) {
+      return res.status(400).json({
+        error: 'Delivery destination must be Maharashtra, Pune, or Delhi'
+      });
+    }
+
+    if (resolvedDefault) {
       run('UPDATE addresses SET is_default = 0 WHERE customer_id = ?', [userId]);
     }
 
     run(
       `UPDATE addresses SET label = ?, full_name = ?, phone = ?, line1 = ?, line2 = ?, city = ?, state = ?, pincode = ?, is_default = ?
       WHERE id = ? AND customer_id = ?`,
-      [label, full_name, phone, line1, line2 || '', city, state, pincode, is_default ? 1 : 0, id, userId]
+      [
+        label,
+        resolvedName,
+        phone,
+        line1,
+        line2 || '',
+        normalizedCity,
+        state || (normalizedCity === 'Delhi' ? 'Delhi' : 'Maharashtra'),
+        pincode,
+        resolvedDefault ? 1 : 0,
+        id,
+        userId
+      ]
     );
 
     return res.json({ success: true });
@@ -932,6 +1051,36 @@ export function createApiRouter(io: SocketIOServer) {
     return res.json(orders);
   });
 
+  // ==========================================
+  // CUSTOMER QR CODE GENERATION
+  // ==========================================
+  // Generates a QR code payload for the customer's selected destination.
+  // Maps customer destination (Maharashtra/Pune/Delhi) to the canonical route profile.
+  // The payload format is: PF1.ROUTE.<code>.<mac10>
+  // Only 3 active profiles: prof-maharashtra, prof-pune, prof-delhi
+  // ==========================================
+  router.get(['/customer/qr', '/api/customer/qr'], requireUser, (req: AuthenticatedRequest, res: Response) => {
+    const { destination } = req.query;
+
+    if (!destination || typeof destination !== 'string') {
+      return res.status(400).json({ error: 'Destination query parameter is required' });
+    }
+
+    const canonical = resolveSortableBinForDestination(destination);
+    if (!canonical) {
+      return res.status(400).json({ error: `Invalid destination. Must be one of: Maharashtra, Pune, Delhi` });
+    }
+
+    const qrPayload = generateRouteQrPayload(canonical.code);
+
+    return res.json({
+      success: true,
+      destination: canonical.displayName,
+      routeCode: canonical.code,
+      qrPayload
+    });
+  });
+
   router.get('/orders/:id', requireUser, (req: AuthenticatedRequest, res: Response) => {
     const { id } = req.params;
     const user = req.user!;
@@ -959,7 +1108,7 @@ export function createApiRouter(io: SocketIOServer) {
 
     const items = query(
       `
-      SELECT oi.*, p.name, p.image_url, p.warehouse_rack_location, p.weight_grams
+      SELECT oi.*, COALESCE(p.sku, 'PF-SKU-' || UPPER(REPLACE(p.id, 'prod-', ''))) as sku, p.name, p.image_url, p.warehouse_rack_location, p.weight_grams
       FROM order_items oi
       JOIN products p ON oi.product_id = p.id
       WHERE oi.order_id = ?
@@ -971,14 +1120,50 @@ export function createApiRouter(io: SocketIOServer) {
     const picking = queryOne('SELECT * FROM picking_tasks WHERE order_id = ?', [id]);
     const packing = queryOne('SELECT * FROM packing_tasks WHERE order_id = ?', [id]);
     const sorting = queryOne('SELECT * FROM sorting_logs WHERE order_id = ?', [id]);
+    const parcel = queryOne(
+      'SELECT id, order_id, label_payload, status, assigned_bin_id, scanned_at, at_pick_point_at, sorted_at, label_print_count, created_at FROM parcels WHERE order_id = ? ORDER BY created_at DESC LIMIT 1',
+      [id]
+    );
+    const disposal = queryOne(
+      'SELECT id, order_id, parcel_id, source, reason, created_at FROM disposal_events WHERE order_id = ? ORDER BY created_at DESC LIMIT 1',
+      [id]
+    );
 
-    return res.json({ order, items, history, picking, packing, sorting });
+    return res.json({ order, items, history, picking, packing, sorting, parcel, disposal });
   });
 
   // REAL ORDER CREATION & CHECKOUT
   const handleCheckout = (req: AuthenticatedRequest, res: Response) => {
     const user = req.user!;
-    const { addressId, paymentMethod, directItem } = req.body;
+    const { addressId, paymentMethod, directItem, destinationCity: bodyDestinationCity } = req.body;
+    const idempotencyKey =
+      (typeof req.body?.idempotencyKey === 'string' && req.body.idempotencyKey.trim()) ||
+      (typeof req.header('idempotency-key') === 'string' && req.header('idempotency-key')?.trim()) ||
+      null;
+
+    if (idempotencyKey) {
+      const existingOrder = queryOne<any>(
+        'SELECT * FROM orders WHERE customer_id = ? AND idempotency_key = ? LIMIT 1',
+        [user.id, idempotencyKey]
+      );
+      if (existingOrder) {
+        const existingInvoice = queryOne<{ id: string }>('SELECT id FROM invoices WHERE order_id = ?', [existingOrder.id]);
+        return res.json({
+          success: true,
+          id: existingOrder.id,
+          orderId: existingOrder.id,
+          invoiceId: existingInvoice?.id || null,
+          destinationCity: existingOrder.destination_city,
+          subtotal: existingOrder.subtotal,
+          gst: existingOrder.gst_amount,
+          total: existingOrder.total_amount,
+          payment_status: existingOrder.payment_status,
+          payment_method: existingOrder.payment_method,
+          status: existingOrder.status,
+          idempotentReplay: true
+        });
+      }
+    }
 
     let itemsToProcess: { productId: string; quantity: number }[] = [];
 
@@ -986,7 +1171,7 @@ export function createApiRouter(io: SocketIOServer) {
       if (!directItem.productId || !directItem.quantity || Number(directItem.quantity) <= 0) {
         return res.status(400).json({ error: 'Invalid product or quantity for direct checkout' });
       }
-      itemsToProcess = [{ productId: directItem.productId, quantity: Number(directItem.quantity) }];
+      itemsToProcess = [{ productId: directItem.productId, quantity: Math.floor(Number(directItem.quantity)) }];
     } else {
       const cartRows = query<{ product_id: string; quantity: number }>(
         'SELECT product_id, quantity FROM cart_items WHERE customer_id = ?',
@@ -1030,17 +1215,28 @@ export function createApiRouter(io: SocketIOServer) {
       });
     }
 
-    // 2. Lookup destination city from address (validate ownership)
-    let destinationCity = 'Pune';
+    // 2. Strictly resolve canonical customer destination (Maharashtra, Pune, Delhi ONLY; never Disposal)
+    let rawDestination: string | null = bodyDestinationCity ? String(bodyDestinationCity) : null;
     if (addressId) {
-      const address = queryOne<{ city: string; customer_id: string }>('SELECT city, customer_id FROM addresses WHERE id = ? AND customer_id = ?', [addressId, user.id]);
+      const address = queryOne<{ city: string; customer_id: string }>(
+        'SELECT city, customer_id FROM addresses WHERE id = ? AND customer_id = ?',
+        [addressId, user.id]
+      );
       if (!address) {
         return res.status(403).json({ error: 'Address not found or does not belong to this account' });
       }
-      if (address.city) {
-        destinationCity = address.city;
+      if (!rawDestination && address.city) {
+        rawDestination = address.city;
       }
     }
+
+    const canonicalDestination = normalizeCustomerDestination(rawDestination);
+    if (!canonicalDestination) {
+      return res.status(400).json({
+        error: 'Please select a valid delivery destination: Maharashtra, Pune, or Delhi.'
+      });
+    }
+    const targetBinSpec = resolveSortableBinForDestination(canonicalDestination)!;
 
     // 3. Backend determines final price & GST (never trust client)
     let subtotal = 0;
@@ -1063,21 +1259,36 @@ export function createApiRouter(io: SocketIOServer) {
     const orderNumber = maxNum + 1;
     const orderId = `ORD-${orderNumber}`;
     const invoiceId = `INV-2026-${orderNumber}`;
-    const now = new Date().toISOString().replace('T', ' ').substring(0, 19);
+    const now = nowSqlUtc();
 
-    const lowStockAlerts: { productId: string; productName: string; remaining: number }[] = [];
+    const stockUpdates: { productId: string; productName: string; remaining: number; threshold: number }[] = [];
 
-    // 5. Execute transaction: Atomic creation and inventory decrement
+    // 5. Execute transaction: Atomic creation, inventory check + decrement, invoice, and audit
     const paymentStatus = paymentMethod === 'COD' ? 'PENDING' : 'PAID';
     const paymentNote = paymentMethod === 'COD'
       ? 'Cash on Delivery — payment collected upon delivery'
-      : `Demo ${paymentMethod} payment verified (simulated)`;
+      : `Demo ${paymentMethod || 'UPI'} payment verified (simulated)`;
     try {
       transaction(() => {
         run(
-          `INSERT INTO orders (id, customer_id, address_id, destination_city, status, payment_status, payment_method, subtotal, gst_amount, total_amount, created_at, updated_at)
-          VALUES (?, ?, ?, ?, 'CONFIRMED', ?, ?, ?, ?, ?, ?, ?)`,
-          [orderId, user.id, addressId || null, destinationCity, paymentStatus, paymentMethod || 'UPI', subtotal, gst, total, now, now]
+          `INSERT INTO orders (id, customer_id, address_id, destination_city, status, payment_status, payment_method, subtotal, gst_amount, total_amount, assigned_bin, assigned_bin_id, idempotency_key, created_at, updated_at)
+          VALUES (?, ?, ?, ?, 'CONFIRMED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            orderId,
+            user.id,
+            addressId || null,
+            canonicalDestination,
+            paymentStatus,
+            paymentMethod || 'UPI',
+            subtotal,
+            gst,
+            total,
+            targetBinSpec.displayName,
+            targetBinSpec.binId,
+            idempotencyKey,
+            now,
+            now
+          ]
         );
 
         for (const item of validatedItems) {
@@ -1087,34 +1298,49 @@ export function createApiRouter(io: SocketIOServer) {
             [oiId, orderId, item.product.id, item.quantity, item.unitPrice]
           );
 
-          // Atomic inventory decrement preventing negative stock
-          run(
-            'UPDATE inventory SET stock_quantity = MAX(0, stock_quantity - ?) WHERE product_id = ?',
-            [item.quantity, item.product.id]
-          );
-
-          // Check if low stock threshold reached
-          const postInv = queryOne<{ stock_quantity: number; low_stock_threshold: number }>(
+          const currentInv = queryOne<{ stock_quantity: number; low_stock_threshold: number }>(
             'SELECT stock_quantity, low_stock_threshold FROM inventory WHERE product_id = ?',
             [item.product.id]
           );
+          const beforeQty = currentInv?.stock_quantity ?? 0;
+          if (beforeQty < item.quantity) {
+            throw new Error(`Insufficient stock for "${item.product.name}". Remaining: ${beforeQty}`);
+          }
+          const afterQty = beforeQty - item.quantity;
+          run('UPDATE inventory SET stock_quantity = ? WHERE product_id = ?', [afterQty, item.product.id]);
 
-          if (postInv && postInv.stock_quantity <= postInv.low_stock_threshold) {
-            lowStockAlerts.push({
+          const threshold = currentInv?.low_stock_threshold ?? 10;
+          stockUpdates.push({
+            productId: item.product.id,
+            productName: item.product.name,
+            remaining: afterQty,
+            threshold
+          });
+
+          if (afterQty === 0) {
+            resolveAlertsByDedupeKey(`stock-low-${item.product.id}`, 'system');
+            createSystemAlert({
+              type: 'OUT_OF_STOCK',
+              severity: 'critical',
+              message: `Out of stock: "${item.product.name}" reached 0 remaining units after ${orderId}.`,
               productId: item.product.id,
-              productName: item.product.name,
-              remaining: postInv.stock_quantity
+              orderId,
+              dedupeKey: `stock-out-${item.product.id}`,
+              io
             });
-            const altId = `alt-ls-${Date.now()}-${item.product.id}`;
-            run(
-              `INSERT INTO alerts (id, type, severity, message, resolved, created_at)
-              VALUES (?, 'LOW_STOCK', 'warning', ?, 0, ?)`,
-              [altId, `Low stock alert for "${item.product.name}": only ${postInv.stock_quantity} remaining.`, now]
-            );
+          } else if (afterQty <= threshold && beforeQty > threshold) {
+            createSystemAlert({
+              type: 'LOW_STOCK',
+              severity: 'warning',
+              message: `Low stock alert for "${item.product.name}": ${afterQty} remaining.`,
+              productId: item.product.id,
+              orderId,
+              dedupeKey: `stock-low-${item.product.id}`,
+              io
+            });
           }
         }
 
-        // Status histories
         run(
           "INSERT INTO order_status_history (id, order_id, status, note, changed_at) VALUES (?, ?, 'PLACED', 'Order placed via Customer Storefront', ?)",
           [`hist-${orderId}-1`, orderId, now]
@@ -1124,11 +1350,8 @@ export function createApiRouter(io: SocketIOServer) {
           [`hist-${orderId}-2`, orderId, paymentNote, now]
         );
 
-        // Picking task
-        run("INSERT INTO picking_tasks (id, order_id, status) VALUES (?, ?, 'PENDING')", [`pick-${orderId}`, orderId]);
+        run("INSERT INTO packing_tasks (id, order_id, status) VALUES (?, ?, 'PENDING')", [`pack-${orderId}`, orderId]);
 
-        // Invoice record
-        // PLACEHOLDER GSTIN — replace with real GSTIN for production use
         const PLACEHOLDER_GSTIN = '27AABCP1234F1Z9';
         run("INSERT INTO invoices (id, order_id, gstin, issued_at) VALUES (?, ?, ?, ?)", [
           invoiceId,
@@ -1137,32 +1360,45 @@ export function createApiRouter(io: SocketIOServer) {
           now
         ]);
 
-        // Clear cart if not direct checkout
+        recordAudit({
+          eventType: 'ORDER_CREATED',
+          actor: user.name || user.email,
+          actorRole: user.role,
+          source: 'customer_checkout',
+          orderId,
+          binCode: targetBinSpec.code,
+          details: `Order ${orderId} created for ${canonicalDestination} (${validatedItems.length} item(s), ₹${total})`
+        });
+
         if (!directItem) {
           run('DELETE FROM cart_items WHERE customer_id = ?', [user.id]);
         }
       });
     } catch (dbErr: any) {
+      if (dbErr?.message?.startsWith('Insufficient stock')) {
+        return res.status(409).json({ error: dbErr.message });
+      }
       console.error('Order creation transaction failed:', dbErr);
       return res.status(500).json({ error: 'Order creation failed. Please try again.' });
     }
 
-    // 6. Emit real-time updates via Socket.io (both standardized names)
     const statusPayload = {
       orderId,
       oldStatus: 'PLACED',
       newStatus: 'CONFIRMED',
+      destinationCity: canonicalDestination,
       timestamp: now
     };
     io.emit('order:status_changed', statusPayload);
     io.emit('order:status:changed', statusPayload);
+    io.emit('order:created', { orderId, destinationCity: canonicalDestination, status: 'CONFIRMED', timestamp: now });
+    io.emit('warehouse:queue_updated', { orderId, status: 'CONFIRMED' });
 
-    for (const alert of lowStockAlerts) {
-      io.emit('inventory:low_stock', {
-        productId: alert.productId,
-        productName: alert.productName,
-        stockQuantity: alert.remaining
-      });
+    for (const s of stockUpdates) {
+      io.emit('inventory:updated', { productId: s.productId, stockQuantity: s.remaining, lowStockThreshold: s.threshold });
+      if (s.remaining <= s.threshold) {
+        io.emit('inventory:low_stock', { productId: s.productId, productName: s.productName, stockQuantity: s.remaining });
+      }
     }
 
     return res.json({
@@ -1170,11 +1406,11 @@ export function createApiRouter(io: SocketIOServer) {
       id: orderId,
       orderId,
       invoiceId,
-      destinationCity,
+      destinationCity: canonicalDestination,
       subtotal,
       gst,
       total,
-      payment_status: paymentMethod === 'COD' ? 'PENDING' : 'PAID',
+      payment_status: paymentStatus,
       payment_method: paymentMethod || 'UPI',
       status: 'CONFIRMED'
     });
@@ -1317,13 +1553,22 @@ export function createApiRouter(io: SocketIOServer) {
       SELECT o.*, u.name as customer_name,
         (SELECT COUNT(*) FROM order_items WHERE order_id = o.id) as item_count,
         (SELECT p.name FROM order_items oi JOIN products p ON oi.product_id = p.id WHERE oi.order_id = o.id LIMIT 1) as primary_product_name,
+        (SELECT GROUP_CONCAT(p.name || ' ×' || oi.quantity, ', ')
+         FROM order_items oi JOIN products p ON oi.product_id = p.id
+         WHERE oi.order_id = o.id) as items_summary,
         (SELECT p.warehouse_rack_location FROM order_items oi JOIN products p ON oi.product_id = p.id WHERE oi.order_id = o.id LIMIT 1) as primary_rack_location,
         pt.status as picking_status,
-        pkt.status as packing_status
+        pkt.status as packing_status,
+        pcl.id as parcel_id,
+        pcl.label_payload as label_payload,
+        COALESCE(pcl.label_print_count, 0) as label_print_count,
+        pcl.first_printed_at as first_printed_at,
+        pcl.last_printed_at as last_printed_at
       FROM orders o
       JOIN users u ON o.customer_id = u.id
       LEFT JOIN picking_tasks pt ON o.id = pt.order_id
       LEFT JOIN packing_tasks pkt ON o.id = pkt.order_id
+      LEFT JOIN parcels pcl ON o.id = pcl.order_id
       WHERE o.status NOT IN ('CANCELLED')
       ORDER BY o.created_at ASC
     `);
@@ -1333,8 +1578,20 @@ export function createApiRouter(io: SocketIOServer) {
       picking: orders.filter(o => o.status === 'PICKING'),
       packing: orders.filter(o => o.status === 'PICKED' || o.status === 'PACKING'),
       ready: orders.filter(o => o.status === 'PACKED'),
-      conveyor: orders.filter(o => ['ON_CONVEYOR', 'CONVEYOR_QUEUED', 'SCANNED', 'DETECTED', 'SORTING', 'SORTED'].includes(o.status)),
-      dispatched: orders.filter(o => o.status === 'DISPATCHED' || o.status === 'DELIVERED')
+      conveyor: orders.filter(o => [
+        'ON_CONVEYOR',
+        'CONVEYOR_QUEUED',
+        'IR1_DETECTED',
+        'SCANNING',
+        'ROUTE_IDENTIFIED',
+        'SCANNED',
+        'DETECTED',
+        'AT_PICK_POINT',
+        'SORTING',
+        'SORTED'
+      ].includes(o.status)),
+      dispatched: orders.filter(o => o.status === 'DISPATCHED' || o.status === 'DELIVERED'),
+      disposed: orders.filter(o => o.status === 'DISPOSED')
     };
 
     return res.json(queue);
@@ -1373,26 +1630,115 @@ export function createApiRouter(io: SocketIOServer) {
     return res.json({ success: true });
   });
 
+  router.post(['/warehouse/packing/start/:orderId', '/warehouse/orders/:orderId/start-packing'], requireStaff, (req: AuthenticatedRequest, res: Response) => {
+    const { orderId } = req.params;
+    const actor = req.user?.name || req.user?.email || 'operator';
+    const order = queryOne<{ id: string; status: string; destination_city: string }>('SELECT id, status, destination_city FROM orders WHERE id = ?', [orderId]);
+    if (!order) return res.status(404).json({ error: `Order ${orderId} not found` });
+
+    if (order.status === 'PACKING') {
+      return res.json({ success: true, alreadyPacking: true });
+    }
+
+    const existingPacking = queryOne('SELECT id FROM packing_tasks WHERE order_id = ?', [orderId]);
+    if (!existingPacking) {
+      run("INSERT INTO packing_tasks (id, order_id, status) VALUES (?, ?, 'PACKING')", [`pack-${orderId}`, orderId]);
+    } else {
+      run("UPDATE packing_tasks SET status = 'PACKING' WHERE order_id = ?", [orderId]);
+    }
+
+    const transition = transitionOrderStatus(orderId, 'PACKING', `Packing & barcode verification started by ${actor}`, io);
+    if (!transition.success) {
+      return res.status(400).json({ error: transition.error });
+    }
+
+    recordAudit({
+      eventType: 'PACKING_STARTED',
+      actor,
+      actorRole: req.user?.role || null,
+      source: 'packing_table',
+      orderId,
+      binCode: normalizeCustomerDestination(order.destination_city)?.toUpperCase() || null,
+      details: `Started packing table verification for ${orderId}`
+    });
+    io.emit('warehouse:queue_updated', { orderId, status: 'PACKING' });
+    return res.json({ success: true });
+  });
+
+  router.post('/warehouse/packing/verify-item', requireStaff, (req: AuthenticatedRequest, res: Response) => {
+    const { orderId, productId, scannedCode, method, verifiedQty, requiredQty } = req.body || {};
+    if (!orderId || !productId) {
+      return res.status(400).json({ error: 'orderId and productId are required' });
+    }
+    const order = queryOne<{ id: string; destination_city: string }>('SELECT id, destination_city FROM orders WHERE id = ?', [orderId]);
+    if (!order) return res.status(404).json({ error: `Order ${orderId} not found` });
+
+    const item = queryOne<{ product_id: string; name: string; quantity: number }>(
+      `SELECT oi.product_id, p.name, oi.quantity
+       FROM order_items oi JOIN products p ON oi.product_id = p.id
+       WHERE oi.order_id = ? AND oi.product_id = ?`,
+      [orderId, productId]
+    );
+    if (!item) return res.status(404).json({ error: `Product ${productId} is not part of order ${orderId}` });
+
+    const actor = req.user?.name || req.user?.email || 'operator';
+    const verificationMode = method === 'manual_fallback' ? 'Manual fallback entry' : 'Barcode scan';
+    recordAudit({
+      eventType: 'BARCODE_VERIFIED',
+      actor,
+      actorRole: req.user?.role || null,
+      source: method === 'manual_fallback' ? 'packing_manual_fallback' : 'packing_barcode_scanner',
+      orderId,
+      productId,
+      binCode: normalizeCustomerDestination(order.destination_city)?.toUpperCase() || null,
+      details: `${verificationMode} verified "${item.name}" (${scannedCode || productId}) — ${verifiedQty ?? item.quantity}/${requiredQty ?? item.quantity} units`
+    });
+    return res.json({ success: true });
+  });
+
   router.post(['/warehouse/packing/complete/:orderId', '/warehouse/orders/:orderId/packed'], requireStaff, (req: AuthenticatedRequest, res: Response) => {
     const { orderId } = req.params;
     const weight_grams = req.body.weightGrams ?? req.body.weight_grams ?? 450;
     const dimensions = req.body.dimensions || '22x16x8 cm';
     const now = new Date().toISOString().replace('T', ' ').substring(0, 19);
+    const actor = req.user?.name || req.user?.email || 'operator';
 
-    run(
-      'UPDATE packing_tasks SET status = "PACKED", weight_grams = ?, dimensions = ?, packed_at = ? WHERE order_id = ?',
-      [weight_grams, dimensions, now, orderId]
-    );
+    const order = queryOne<{ id: string; destination_city: string }>('SELECT id, destination_city FROM orders WHERE id = ?', [orderId]);
+    if (!order) return res.status(404).json({ error: `Order ${orderId} not found` });
+
+    const existingPacking = queryOne('SELECT id FROM packing_tasks WHERE order_id = ?', [orderId]);
+    if (!existingPacking) {
+      run(
+        'INSERT INTO packing_tasks (id, order_id, status, weight_grams, dimensions, packed_at) VALUES (?, ?, "PACKED", ?, ?, ?)',
+        [`pack-${orderId}`, orderId, weight_grams, dimensions, now]
+      );
+    } else {
+      run(
+        'UPDATE packing_tasks SET status = "PACKED", weight_grams = ?, dimensions = ?, packed_at = ? WHERE order_id = ?',
+        [weight_grams, dimensions, now, orderId]
+      );
+    }
 
     const transition = transitionOrderStatus(
       orderId,
       'PACKED',
-      `Carton verified & sealed (${weight_grams}g, ${dimensions}). Shipping label applied.`,
+      `Carton verified & packed (${weight_grams}g, ${dimensions}). Ready for Label Studio.`,
       io
     );
     if (!transition.success) {
       return res.status(400).json({ error: transition.error });
     }
+
+    recordAudit({
+      eventType: 'ORDER_PACKED',
+      actor,
+      actorRole: req.user?.role || null,
+      source: 'packing_table',
+      orderId,
+      binCode: normalizeCustomerDestination(order.destination_city)?.toUpperCase() || null,
+      details: `Packed ${orderId} for ${order.destination_city} (${weight_grams}g, ${dimensions}) — ready for Label Studio`
+    });
+    io.emit('warehouse:queue_updated', { orderId, status: 'PACKED' });
     return res.json({ success: true });
   });
 
@@ -1510,17 +1856,32 @@ export function createApiRouter(io: SocketIOServer) {
     const { orderId } = req.body;
     if (!orderId) return res.status(400).json({ error: 'orderId is required' });
 
-    // Verify order exists and is in a valid state for labeling
-    const order = queryOne<{ id: string; status: string }>(
-      "SELECT id, status FROM orders WHERE id = ?", [orderId]
+    const order = queryOne<{ id: string; status: string; destination_city: string }>(
+      "SELECT id, status, destination_city FROM orders WHERE id = ?", [orderId]
     );
     if (!order) return res.status(404).json({ error: `Order ${orderId} not found` });
-    if (!['PACKED', 'PICKED', 'PACKING'].includes(order.status)) {
-      return res.status(400).json({ error: `Order is ${order.status} — must be PACKED to generate a label` });
+    if (order.status === 'DISPOSED' || order.status === 'CANCELLED') {
+      return res.status(400).json({ error: `Order ${orderId} is ${order.status} and cannot receive a shipping QR label` });
+    }
+    if (!['PICKED', 'PACKING', 'PACKED', 'ON_CONVEYOR', 'CONVEYOR_QUEUED', 'ROUTE_IDENTIFIED', 'SCANNED', 'DETECTED', 'AT_PICK_POINT', 'SORTING', 'SORTED'].includes(order.status)) {
+      return res.status(400).json({ error: `Order is ${order.status} — must be at Packing or Packed to generate a label` });
     }
 
     try {
       const result = createOrGetLabel(orderId);
+      if (result.isNew) {
+        recordAudit({
+          eventType: 'LABEL_GENERATED',
+          actor: req.user?.name || req.user?.email || 'operator',
+          actorRole: req.user?.role || null,
+          source: 'packing_station',
+          orderId,
+          binCode: result.bin?.label?.toUpperCase() || null,
+          details: `Generated QR shipping label ${result.parcel.id} for ${orderId} -> ${result.bin?.label || 'Target Bin'}`
+        });
+        io.emit('warehouse:queue_updated', { orderId, parcelId: result.parcel.id, labelGenerated: true });
+        io.emit('pipeline:state', getPipelineSnapshot());
+      }
       return res.json({
         success: true,
         parcel: result.parcel,
@@ -1529,19 +1890,47 @@ export function createApiRouter(io: SocketIOServer) {
         isNew: result.isNew
       });
     } catch (err: any) {
-      return res.status(500).json({ error: err.message || 'Failed to generate label' });
+      return res.status(400).json({ error: err.message || 'Failed to generate label' });
     }
   });
 
   router.post('/warehouse/labels/printed', requireStaff, (req: AuthenticatedRequest, res: Response) => {
-    const { parcelId } = req.body;
+    const { parcelId, confirmReprint } = req.body;
     if (!parcelId) return res.status(400).json({ error: 'parcelId is required' });
 
     try {
+      const parcel = queryOne<{ order_id: string; label_print_count: number; assigned_bin_id: string | null }>(
+        'SELECT order_id, label_print_count, assigned_bin_id FROM parcels WHERE id = ?',
+        [parcelId]
+      );
+      if (!parcel) return res.status(404).json({ error: `Parcel ${parcelId} not found` });
+
+      const isReprint = (parcel.label_print_count || 0) > 0;
+      if (isReprint && confirmReprint === false) {
+        return res.status(409).json({
+          error: 'Label has already been printed. Confirm deliberate reprint to proceed.'
+        });
+      }
+
       recordLabelPrinted(parcelId);
-      return res.json({ success: true });
+      const updatedCount = (parcel.label_print_count || 0) + 1;
+      const binSpec = getCanonicalBinByCode(parcel.assigned_bin_id);
+
+      recordAudit({
+        eventType: isReprint ? 'LABEL_REPRINTED' : 'LABEL_PRINTED',
+        actor: req.user?.name || req.user?.email || 'operator',
+        actorRole: req.user?.role || null,
+        source: 'label_studio',
+        orderId: parcel.order_id || null,
+        binCode: binSpec?.code || null,
+        details: isReprint
+          ? `Reprinted QR label for parcel ${parcelId} (copy #${updatedCount})`
+          : `Printed QR label for parcel ${parcelId}`
+      });
+      io.emit('warehouse:queue_updated', { orderId: parcel.order_id, parcelId, labelPrinted: true });
+      return res.json({ success: true, printCount: updatedCount, isReprint });
     } catch (err: any) {
-      return res.status(500).json({ error: err.message || 'Failed to record print' });
+      return res.status(400).json({ error: err.message || 'Failed to record print' });
     }
   });
 
@@ -1575,24 +1964,101 @@ export function createApiRouter(io: SocketIOServer) {
   });
 
   // ==========================================
-  // SCAN ENDPOINT
+  // SCAN ENDPOINT & DISPOSAL WORKFLOW (BIN 4)
   // ==========================================
   router.post(['/warehouse/scan', '/operator/scan', '/api/operator/scan'], requireStaff, (req: AuthenticatedRequest, res: Response) => {
-    const { payload, source, decodeMs, deviceId } = req.body;
+    const { payload, source, orderId, decodeMs, deviceId, boxPresent } = req.body;
     if (!payload) return res.status(400).json({ error: 'payload is required' });
 
     try {
       const result = processScan({
         payload: String(payload),
         source: source || 'browser_camera',
+        orderId: orderId ? String(orderId) : undefined,
         decodeMs: decodeMs ? Number(decodeMs) : undefined,
         deviceId: deviceId || undefined,
-        operatorId: req.user?.id
+        operatorId: req.user?.id,
+        operatorName: req.user?.name,
+        boxPresent: typeof boxPresent === 'boolean' ? boxPresent : hasConfirmedBoxAtStation()
       }, io);
       return res.json(result);
     } catch (err: any) {
       return res.status(500).json({ error: err.message || 'Scan processing failed' });
     }
+  });
+
+  router.get(['/operator/labels/verification', '/warehouse/labels/verification'], requireStaff, (req: Request, res: Response) => {
+    const orderId = req.query.orderId ? String(req.query.orderId) : undefined;
+    const state = getDestinationVerificationState(orderId);
+    return res.json(state);
+  });
+
+  router.post(['/operator/labels/active-order', '/warehouse/labels/active-order'], requireStaff, (req: Request, res: Response) => {
+    const { orderId } = req.body || {};
+    if (!orderId) return res.status(400).json({ error: 'orderId is required' });
+    try {
+      const state = setActiveVerificationOrder(String(orderId), io);
+      return res.json({ success: true, ...state });
+    } catch (err: any) {
+      return res.status(404).json({ error: err.message || 'Order not found' });
+    }
+  });
+
+  router.post(['/operator/labels/scanning-state', '/warehouse/labels/scanning-state'], requireStaff, (req: Request, res: Response) => {
+    const { orderId, status, message } = req.body || {};
+    if (!['SCANNING', 'NOT_SCANNED', 'SCAN_ERROR'].includes(status)) {
+      return res.status(400).json({ error: 'status must be SCANNING, NOT_SCANNED, or SCAN_ERROR' });
+    }
+    const state = setDestinationScanningStatus(orderId ? String(orderId) : null, status, message ? String(message) : undefined, io);
+    return res.json({ success: true, ...state });
+  });
+
+  router.post(
+    ['/warehouse/disposal', '/operator/disposal', '/warehouse/orders/:orderId/dispose'],
+    requireStaff,
+    (req: AuthenticatedRequest, res: Response) => {
+      const orderId = req.params.orderId || req.body.orderId || null;
+      const { parcelId, source, reason, rawPayload, deviceId, dispatchArm } = req.body || {};
+
+      const validSources = ['PACKING_TABLE', 'CONVEYOR_NO_QR', 'CONVEYOR_INVALID_QR', 'MANUAL'] as const;
+      const resolvedSource = validSources.includes(source)
+        ? source
+        : orderId
+        ? 'PACKING_TABLE'
+        : 'MANUAL';
+
+      try {
+        const result = recordDisposalEvent(
+          {
+            orderId,
+            parcelId: parcelId || null,
+            source: resolvedSource,
+            reason: (reason && String(reason).trim()) || 'Damaged or unlabelled parcel routed to Disposal (Bin 4)',
+            rawPayload: rawPayload || null,
+            operatorId: req.user?.id || null,
+            actorName: req.user?.name || req.user?.email || 'operator',
+            deviceId: deviceId || null,
+            dispatchArm: Boolean(dispatchArm)
+          },
+          io
+        );
+        return res.json({ success: true, ...result });
+      } catch (err: any) {
+        return res.status(400).json({ error: err.message || 'Failed to record disposal event' });
+      }
+    }
+  );
+
+  router.get(['/warehouse/disposals', '/operator/disposals'], requireStaff, (_req: Request, res: Response) => {
+    const events = query(
+      `SELECT de.*, o.destination_city, u.name as operator_name
+       FROM disposal_events de
+       LEFT JOIN orders o ON de.order_id = o.id
+       LEFT JOIN users u ON de.operator_id = u.id
+       ORDER BY de.created_at DESC
+       LIMIT 50`
+    );
+    return res.json(events);
   });
 
   router.get('/warehouse/scan-events', requireStaff, (_req: Request, res: Response) => {
@@ -1607,29 +2073,47 @@ export function createApiRouter(io: SocketIOServer) {
   });
 
   // ==========================================
-  // BINS (category-based routing)
+  // BINS (Canonical 4 Bins: Maharashtra, Pune, Delhi, Disposal)
   // ==========================================
   router.get(['/warehouse/bins-config', '/admin/bins', '/api/admin/bins'], requireStaff, (_req: Request, res: Response) => {
     const bins = query(`
-      SELECT b.*, c.name as category_name, c.slug as category_slug
+      SELECT b.*,
+        CASE WHEN b.is_disposable_fallback = 1 THEN 'Disposal / Reject' ELSE b.label END as category_name,
+        b.label as category_slug
       FROM bins b
-      LEFT JOIN categories c ON b.category_id = c.id
+      WHERE b.is_active = 1 AND b.bin_number BETWEEN 1 AND 4
       ORDER BY b.bin_number ASC
     `);
     return res.json(bins);
   });
 
-  router.put(['/warehouse/bins-config/:binId', '/admin/bins/:binId', '/api/admin/bins/:binId'], requireStaff, (req: Request, res: Response) => {
+  router.put(['/warehouse/bins-config/:binId', '/admin/bins/:binId', '/api/admin/bins/:binId'], requireStaff, (req: AuthenticatedRequest, res: Response) => {
     const { binId } = req.params;
-    const { label, category_id, servo_preset_json, is_active } = req.body;
-    const now = new Date().toISOString().replace('T', ' ').substring(0, 19);
+    const { servo_preset_json, is_active } = req.body;
+    const now = nowSqlUtc();
 
-    if (label !== undefined) run("UPDATE bins SET label = ?, updated_at = ? WHERE id = ?", [label, now, binId]);
-    if (category_id !== undefined) run("UPDATE bins SET category_id = ?, updated_at = ? WHERE id = ?", [category_id, now, binId]);
-    if (servo_preset_json !== undefined) run("UPDATE bins SET servo_preset_json = ?, updated_at = ? WHERE id = ?", [servo_preset_json, now, binId]);
-    if (is_active !== undefined) run("UPDATE bins SET is_active = ?, updated_at = ? WHERE id = ?", [is_active ? 1 : 0, now, binId]);
+    const canonicalBin = CANONICAL_BINS.find(b => b.binId === binId);
+    if (!canonicalBin) {
+      return res.status(400).json({ error: 'Only canonical bins bin-1 through bin-4 can be configured' });
+    }
 
-    return res.json({ success: true });
+    if (servo_preset_json !== undefined) {
+      run("UPDATE bins SET servo_preset_json = ?, updated_at = ? WHERE id = ?", [servo_preset_json, now, binId]);
+    }
+    if (is_active !== undefined && !canonicalBin.isDisposal) {
+      run("UPDATE bins SET is_active = ?, updated_at = ? WHERE id = ?", [is_active ? 1 : 0, now, binId]);
+    }
+
+    recordAudit({
+      eventType: 'CALIBRATION_UPDATED',
+      actor: req.user?.name || req.user?.email || 'staff',
+      actorRole: req.user?.role || null,
+      source: 'bin_config',
+      binCode: canonicalBin.code,
+      details: `Updated configuration for Bin ${canonicalBin.binNumber} (${canonicalBin.displayName})`
+    });
+
+    return res.json({ success: true, label: canonicalBin.displayName });
   });
 
   router.post('/admin/bins/:binId/test-move', requireAdmin, (req: Request, res: Response) => {
@@ -1664,6 +2148,243 @@ export function createApiRouter(io: SocketIOServer) {
   router.get(['/operator/pipeline/state', '/warehouse/pipeline/state', '/warehouse/pipeline-snapshot'], requireStaff, (_req: Request, res: Response) => {
     const snapshot = getPipelineSnapshot();
     return res.json(snapshot);
+  });
+
+  router.get(['/operator/pipeline/progress', '/warehouse/pipeline/progress'], requireStaff, (req: Request, res: Response) => {
+    const targetId = (req.query.orderId as string | undefined) || (req.query.parcelId as string | undefined);
+    const report = getParcelProgressReport(targetId);
+    return res.json(report);
+  });
+
+  router.post(['/operator/simulator/ir-event', '/warehouse/simulator/ir-event'], requireStaff, (req: Request, res: Response) => {
+    const cfg = getConfig();
+    if (cfg.HARDWARE_MODE !== 'simulator') {
+      return res.status(403).json({ error: 'Simulator IR trigger is only permitted in simulator mode' });
+    }
+    const { sensorId, state = 'TRIGGERED' } = req.body || {};
+    if (sensorId !== 'IR1' && sensorId !== 'IR2') {
+      return res.status(400).json({ error: 'sensorId must be IR1 or IR2' });
+    }
+    const result = handleIrEvent(
+      {
+        deviceId: 'conveyor-esp32',
+        sensorId,
+        state: state === 'CLEAR' ? 'CLEAR' : 'TRIGGERED',
+        seq: Date.now() % 1000000,
+        ts: Date.now()
+      },
+      io
+    );
+    return res.json(result);
+  });
+
+  router.post(['/operator/simulator/complete-arm', '/warehouse/simulator/complete-arm'], requireStaff, (req: Request, res: Response) => {
+    const cfg = getConfig();
+    if (cfg.HARDWARE_MODE !== 'simulator') {
+      return res.status(403).json({ error: 'Simulator arm completion is only permitted in simulator mode' });
+    }
+    const { commandId, durationMs = 2100 } = req.body || {};
+    if (!commandId) {
+      return res.status(400).json({ error: 'commandId is required' });
+    }
+    const result = completeCommand(String(commandId), Number(durationMs) || 2100, io);
+    return res.json(result);
+  });
+
+  router.get('/operator/dashboard-summary', requireStaff, (_req: Request, res: Response) => {
+    const todayPrefix = `${nowSqlUtc().slice(0, 10)}%`;
+
+    const ordersToday =
+      queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) as cnt FROM orders WHERE created_at LIKE ? AND status != 'CANCELLED' AND (is_demo IS NULL OR is_demo = 0)`,
+        [todayPrefix]
+      )?.cnt || 0;
+
+    const packingPendingCount =
+      queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) as cnt FROM orders WHERE status IN ('CONFIRMED', 'PICKING', 'PICKED', 'PACKING')`
+      )?.cnt || 0;
+
+    const packedReadyCount =
+      queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) as cnt FROM orders WHERE status IN ('PACKED', 'ON_CONVEYOR')`
+      )?.cnt || 0;
+
+    const labelsPrintedTotal =
+      queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) as cnt FROM parcels WHERE label_print_count > 0`
+      )?.cnt || 0;
+
+    // Partition PACKED orders using canonical destination routing so Dashboard, Sidebar, and Label Studio match exactly
+    const packedRows = query<{ id: string; destination_city: string; label_print_count: number }>(`
+      SELECT o.id, o.destination_city, COALESCE(p.label_print_count, 0) as label_print_count
+      FROM orders o
+      LEFT JOIN parcels p ON o.id = p.order_id
+      WHERE o.status = 'PACKED'
+    `);
+    let labelsEligibleTotal = 0;
+    let labelsPendingCount = 0;
+    let labelsPrintedReadyCount = 0;
+    let labelsBlockedCount = 0;
+    for (const row of packedRows) {
+      if (resolveSortableBinForDestination(row.destination_city)) {
+        labelsEligibleTotal++;
+        if ((row.label_print_count || 0) > 0) {
+          labelsPrintedReadyCount++;
+        } else {
+          labelsPendingCount++;
+        }
+      } else {
+        labelsBlockedCount++;
+      }
+    }
+
+    const sortedToday =
+      queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) as cnt FROM sorting_logs WHERE detected_at LIKE ? AND sort_result IN ('SUCCESS', 'MANUAL_OVERRIDE') AND (assigned_bin_id IS NULL OR assigned_bin_id != 'bin-4')`,
+        [todayPrefix]
+      )?.cnt || 0;
+
+    const disposalCount =
+      queryOne<{ parcel_count: number }>(`SELECT parcel_count FROM bins WHERE id = 'bin-4'`)?.parcel_count || 0;
+
+    const bins = query(
+      `SELECT b.* FROM bins b WHERE b.is_active = 1 AND b.bin_number BETWEEN 1 AND 4 ORDER BY b.bin_number ASC`
+    );
+
+    const recentOrders = query(`
+      SELECT o.*, u.name as customer_name,
+        (SELECT COUNT(*) FROM order_items WHERE order_id = o.id) as item_count,
+        (SELECT p.name FROM order_items oi JOIN products p ON oi.product_id = p.id WHERE oi.order_id = o.id LIMIT 1) as primary_product_name,
+        (SELECT GROUP_CONCAT(p.name || ' ×' || oi.quantity, ', ')
+         FROM order_items oi JOIN products p ON oi.product_id = p.id
+         WHERE oi.order_id = o.id) as items_summary,
+        pcl.id as parcel_id,
+        COALESCE(pcl.label_print_count, 0) as label_print_count
+      FROM orders o
+      JOIN users u ON o.customer_id = u.id
+      LEFT JOIN parcels pcl ON o.id = pcl.order_id
+      WHERE o.status != 'CANCELLED' AND (o.is_demo IS NULL OR o.is_demo = 0)
+      ORDER BY o.created_at DESC
+      LIMIT 8
+    `);
+
+    const snapshot = getPipelineSnapshot();
+    const recentActivity = (snapshot.recentScans || []).slice(0, 8).map(sc => ({
+      id: sc.id,
+      timestamp: sc.created_at,
+      parcelId: sc.parcel_id,
+      orderId: sc.order_id || null,
+      productSummary: sc.product_summary || null,
+      scanResult: sc.result,
+      destination: sc.destination_label || '—',
+      routingState: sc.routing_state || 'Processed'
+    }));
+
+    return res.json({
+      ordersToday,
+      packingPendingCount,
+      packedReadyCount,
+      labelsPrintedTotal,
+      labelsPendingCount,
+      labelsEligibleTotal,
+      labelsPrintedReadyCount,
+      labelsBlockedCount,
+      sortedToday,
+      disposalCount,
+      bins,
+      recentOrders,
+      recentActivity
+    });
+  });
+
+  router.post('/operator/camera-status', requireStaff, (req: AuthenticatedRequest, res: Response) => {
+    const { status, error, deviceLabel } = req.body || {};
+    const validStatuses = ['ACTIVE', 'READY', 'DISCONNECTED', 'ERROR', 'UNKNOWN'] as const;
+    if (!validStatuses.includes(status)) {
+      return res.status(400).json({ error: 'Invalid camera status' });
+    }
+    const updated = updateCameraStatus(
+      {
+        status,
+        error: error ? String(error) : null,
+        deviceLabel: deviceLabel ? String(deviceLabel) : null,
+        actor: req.user?.name || req.user?.email || 'operator'
+      },
+      io
+    );
+    return res.json({ success: true, camera: updated });
+  });
+
+  router.post(['/operator/conveyor/speed', '/warehouse/conveyor/speed'], requireStaff, (req: Request, res: Response) => {
+    const { speedPct } = req.body || {};
+    if (speedPct === undefined || !Number.isFinite(Number(speedPct))) {
+      return res.status(400).json({ error: 'Numeric speedPct (0-100) is required' });
+    }
+    const state = setConveyorSpeedPct(Number(speedPct), io);
+    return res.json({ success: true, ...state });
+  });
+
+  // Electronics & Project Hardware Inventory (separate from retail product catalog)
+  router.get('/warehouse/hardware-inventory', requireStaff, (_req: Request, res: Response) => {
+    const items = query(`SELECT * FROM hardware_inventory ORDER BY category ASC, name ASC`);
+    return res.json(items);
+  });
+
+  router.put('/warehouse/hardware-inventory/:id', requireStaff, (req: AuthenticatedRequest, res: Response) => {
+    const { id } = req.params;
+    const existing = queryOne<any>(`SELECT * FROM hardware_inventory WHERE id = ?`, [id]);
+    if (!existing) return res.status(404).json({ error: 'Hardware component not found' });
+
+    const { verified_quantity, spare_quantity, usage_status, location, notes } = req.body || {};
+    const now = nowSqlUtc();
+
+    const parsedVerified =
+      verified_quantity === '' || verified_quantity === null || verified_quantity === undefined
+        ? (verified_quantity === null ? null : existing.verified_quantity)
+        : Math.max(0, Math.floor(Number(verified_quantity)));
+    const parsedSpare =
+      spare_quantity === '' || spare_quantity === null || spare_quantity === undefined
+        ? (spare_quantity === null ? null : existing.spare_quantity)
+        : Math.max(0, Math.floor(Number(spare_quantity)));
+
+    const allowedUsage = ['IN_USE', 'SPARE', 'FAULTY', 'UNCONFIRMED'];
+    const nextUsage = usage_status && allowedUsage.includes(usage_status) ? usage_status : existing.usage_status;
+    const nextLocation = location !== undefined ? String(location) : existing.location;
+    const nextNotes = notes !== undefined ? String(notes) : existing.notes;
+
+    run(
+      `UPDATE hardware_inventory
+       SET verified_quantity = ?, spare_quantity = ?, usage_status = ?, location = ?, notes = ?, updated_at = ?
+       WHERE id = ?`,
+      [parsedVerified, parsedSpare, nextUsage, nextLocation, nextNotes, now, id]
+    );
+
+    const actor = req.user?.name || req.user?.email || 'operator';
+    recordAudit({
+      eventType: 'HARDWARE_INVENTORY_UPDATED',
+      actor,
+      actorRole: req.user?.role || null,
+      source: 'floor_inventory',
+      productId: id,
+      details: `Updated ${existing.name}: qty=${parsedVerified === null ? 'Quantity not confirmed' : parsedVerified}, status=${nextUsage}, loc=${nextLocation}`
+    });
+
+    if (nextUsage === 'FAULTY' || parsedVerified === 0) {
+      createSystemAlert({
+        type: 'HARDWARE_ERROR',
+        severity: nextUsage === 'FAULTY' ? 'critical' : 'warning',
+        message: `${existing.name} marked ${nextUsage === 'FAULTY' ? 'FAULTY' : 'zero verified stock'} in Floor Inventory`,
+        productId: id,
+        dedupeKey: `hw-bom-${id}`,
+        io
+      });
+    } else {
+      resolveAlertsByDedupeKey(`hw-bom-${id}`, actor);
+    }
+
+    const updated = queryOne(`SELECT * FROM hardware_inventory WHERE id = ?`, [id]);
+    return res.json({ success: true, item: updated });
   });
 
   router.post(['/operator/estop', '/warehouse/estop'], requireStaff, (req: AuthenticatedRequest, res: Response) => {
@@ -1713,9 +2434,21 @@ export function createApiRouter(io: SocketIOServer) {
       return res.status(400).json({ error: 'Batch size limited to 12 labels' });
     }
     const results = [];
+    const actor = req.user?.name || req.user?.email || 'operator';
     for (const oid of orderIds) {
       try {
         const lbl = createOrGetLabel(oid);
+        if (lbl.isNew) {
+          recordAudit({
+            eventType: 'LABEL_GENERATED',
+            actor,
+            actorRole: req.user?.role || null,
+            source: 'label_studio',
+            orderId: oid,
+            binCode: lbl.bin?.label?.toUpperCase() || null,
+            details: `Generated QR shipping label ${lbl.parcel.id} for ${oid} -> ${lbl.bin?.label || 'Target Bin'}`
+          });
+        }
         results.push({ orderId: oid, ...lbl });
       } catch (err: any) {
         results.push({ orderId: oid, error: err.message });
@@ -1730,16 +2463,32 @@ export function createApiRouter(io: SocketIOServer) {
     );
     if (!product) return res.status(500).json({ error: 'No products in database' });
 
+    const requestedDest = req.body?.destinationCity ? normalizeCustomerDestination(req.body.destinationCity) : null;
+    const targetSpec =
+      (requestedDest && resolveSortableBinForDestination(requestedDest)) ||
+      SORTABLE_DESTINATION_BINS[Math.floor(Math.random() * SORTABLE_DESTINATION_BINS.length)];
+
     const orderId = `ORD-DEMO-${Date.now().toString().slice(-6)}`;
-    const now = new Date().toISOString().replace('T', ' ').substring(0, 19);
+    const now = nowSqlUtc();
     const customer = queryOne<{ id: string }>("SELECT id FROM users WHERE role = 'customer' LIMIT 1");
-    const customerId = customer?.id || 'usr-cust-demo';
+    const customerId = customer?.id || 'usr-customer-1';
 
     transaction(() => {
       run(`
-        INSERT INTO orders (id, customer_id, total_amount, subtotal, gst_amount, status, payment_status, destination_city, is_demo, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, 'PACKED', 'PAID', 'Mumbai', 1, ?, ?)
-      `, [orderId, customerId, product.price, Math.round(product.price * 0.82), Math.round(product.price * 0.18), now, now]);
+        INSERT INTO orders (id, customer_id, total_amount, subtotal, gst_amount, status, payment_status, destination_city, assigned_bin, assigned_bin_id, is_demo, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, 'PACKED', 'PAID', ?, ?, ?, 1, ?, ?)
+      `, [
+        orderId,
+        customerId,
+        product.price,
+        Math.round(product.price * 0.82),
+        Math.round(product.price * 0.18),
+        targetSpec.displayName,
+        targetSpec.displayName,
+        targetSpec.binId,
+        now,
+        now
+      ]);
 
       run(`
         INSERT INTO order_items (id, order_id, product_id, quantity, unit_price)
@@ -1748,15 +2497,33 @@ export function createApiRouter(io: SocketIOServer) {
 
       run(`
         INSERT INTO order_status_history (id, order_id, status, note, changed_by, changed_at)
-        VALUES (?, ?, 'PACKED', 'Demo order created in PACKED state', ?, ?)
-      `, [`hist-${Date.now()}`, orderId, req.user?.id || 'operator', now]);
+        VALUES (?, ?, 'PACKED', ?, ?, ?)
+      `, [
+        `hist-${Date.now()}`,
+        orderId,
+        `Demo order created in PACKED state for ${targetSpec.displayName}`,
+        req.user?.id || 'operator',
+        now
+      ]);
+
+      recordAudit({
+        eventType: 'ORDER_CREATED',
+        actor: req.user?.name || req.user?.email || 'operator',
+        actorRole: req.user?.role || null,
+        source: 'demo_order',
+        orderId,
+        binCode: targetSpec.code,
+        details: `Created demo order ${orderId} for ${targetSpec.displayName} (Bin ${targetSpec.binNumber})`
+      });
     });
 
     const labelData = createOrGetLabel(orderId);
+    io?.emit('warehouse:queue_updated', { orderId, status: 'PACKED' });
 
     return res.json({
       success: true,
       orderId,
+      destinationCity: targetSpec.displayName,
       parcel: labelData.parcel,
       labelPayload: labelData.labelPayload,
       bin: labelData.bin
@@ -1852,26 +2619,45 @@ export function createApiRouter(io: SocketIOServer) {
   });
 
   // ==========================================
-  // ROUTE PROFILES (Admin Destination Management)
+  // ROUTE PROFILES (Canonical 3 Destination QR Profiles: Maharashtra, Pune, Delhi)
   // ==========================================
   router.get(['/admin/route-profiles', '/api/admin/route-profiles'], requireStaff, (_req: Request, res: Response) => {
-    const profiles = query(`
+    const profiles = query<any>(`
       SELECT rp.*, b.bin_number, b.label as target_bin_label, b.is_disposable_fallback as bin_disposable
       FROM qr_route_profiles rp
       JOIN bins b ON rp.target_bin_id = b.id
-      ORDER BY rp.is_disposable_fallback ASC, b.bin_number ASC
+      WHERE rp.is_active = 1 AND b.is_active = 1 AND b.is_disposable_fallback = 0 AND b.bin_number BETWEEN 1 AND 3
+      ORDER BY b.bin_number ASC
     `);
-    return res.json(profiles);
+
+    const synced = profiles.map(rp => {
+      const canonical = getCanonicalBinByCode(rp.code) || getCanonicalBinByCode(rp.city);
+      if (canonical && !canonical.isDisposal) {
+        try {
+          const validPayload = generateRouteQrPayload(canonical.code);
+          if (rp.qr_code_payload !== validPayload) {
+            run('UPDATE qr_route_profiles SET qr_code_payload = ? WHERE id = ?', [validPayload, rp.id]);
+            return { ...rp, qr_code_payload: validPayload };
+          }
+        } catch {}
+      }
+      return rp;
+    });
+
+    return res.json(synced);
   });
 
   router.put(['/admin/route-profiles/:id', '/api/admin/route-profiles/:id'], requireAdmin, (req: Request, res: Response) => {
     const { id } = req.params;
     const { name, city, target_bin_id, is_active, notes } = req.body;
-    const now = new Date().toISOString().replace('T', ' ').substring(0, 19);
+    const now = nowSqlUtc();
 
     const existing = queryOne("SELECT id FROM qr_route_profiles WHERE id = ?", [id]);
     if (!existing) return res.status(404).json({ error: 'Route profile not found' });
 
+    if (target_bin_id !== undefined && target_bin_id === DISPOSAL_BIN.binId) {
+      return res.status(400).json({ error: 'QR route profiles cannot target Disposal (Bin 4)' });
+    }
     if (name !== undefined) run("UPDATE qr_route_profiles SET name = ?, updated_at = ? WHERE id = ?", [name, now, id]);
     if (city !== undefined) run("UPDATE qr_route_profiles SET city = ?, updated_at = ? WHERE id = ?", [city, now, id]);
     if (target_bin_id !== undefined) run("UPDATE qr_route_profiles SET target_bin_id = ?, updated_at = ? WHERE id = ?", [target_bin_id, now, id]);
@@ -1887,7 +2673,12 @@ export function createApiRouter(io: SocketIOServer) {
       return res.status(400).json({ error: 'code, name, city, and target_bin_id are required' });
     }
 
-    const cleanCode = code.trim().toUpperCase();
+    const canonical = getCanonicalBinByCode(code);
+    if (!canonical || canonical.isDisposal || target_bin_id === DISPOSAL_BIN.binId) {
+      return res.status(400).json({ error: 'QR route profiles are restricted to Maharashtra, Pune, and Delhi (never Disposal)' });
+    }
+
+    const cleanCode = canonical.code;
     const existing = queryOne("SELECT id FROM qr_route_profiles WHERE UPPER(code) = ?", [cleanCode]);
     if (existing) {
       return res.status(409).json({ error: `Route profile with code ${cleanCode} already exists` });
@@ -1895,7 +2686,7 @@ export function createApiRouter(io: SocketIOServer) {
 
     const id = `prof-${cleanCode.toLowerCase()}-${Date.now().toString().slice(-4)}`;
     const qrPayload = generateRouteQrPayload(cleanCode);
-    const now = new Date().toISOString().replace('T', ' ').substring(0, 19);
+    const now = nowSqlUtc();
 
     run(
       `INSERT INTO qr_route_profiles (id, code, name, city, target_bin_id, is_disposable_fallback, is_active, qr_code_payload, notes, created_at, updated_at)
@@ -1908,15 +2699,22 @@ export function createApiRouter(io: SocketIOServer) {
 
   router.get(['/admin/route-profiles/:id/qr', '/api/admin/route-profiles/:id/qr'], requireStaff, (req: Request, res: Response) => {
     const { id } = req.params;
-    const profile = queryOne<{ code: string; name: string; qr_code_payload: string }>(
-      "SELECT code, name, qr_code_payload FROM qr_route_profiles WHERE id = ? OR UPPER(code) = UPPER(?)",
+    const profile = queryOne<{ id: string; code: string; name: string; qr_code_payload: string; is_disposable_fallback: number }>(
+      "SELECT id, code, name, qr_code_payload, is_disposable_fallback FROM qr_route_profiles WHERE id = ? OR UPPER(code) = UPPER(?)",
       [id, id]
     );
     if (!profile) return res.status(404).json({ error: 'Route profile not found' });
+    if (profile.is_disposable_fallback === 1) {
+      return res.status(400).json({ error: 'Disposal bin does not support QR code labels' });
+    }
+    const validPayload = generateRouteQrPayload(profile.code);
+    if (profile.qr_code_payload !== validPayload) {
+      run('UPDATE qr_route_profiles SET qr_code_payload = ? WHERE id = ?', [validPayload, profile.id]);
+    }
     return res.json({
       code: profile.code,
       name: profile.name,
-      payload: profile.qr_code_payload
+      payload: validPayload
     });
   });
 
@@ -1982,7 +2780,7 @@ export function createApiRouter(io: SocketIOServer) {
   // ==========================================
   const getInventoryHandler = (_req: Request, res: Response) => {
     const items = query(`
-      SELECT p.id, inv.product_id, inv.stock_quantity, inv.low_stock_threshold,
+      SELECT p.id, COALESCE(p.sku, 'PF-SKU-' || UPPER(REPLACE(p.id, 'prod-', ''))) as sku, inv.product_id, inv.stock_quantity, inv.low_stock_threshold,
              p.name, p.price, p.category_id, p.warehouse_rack_location, p.weight_grams, p.image_url, p.description, p.rating, p.rating_count,
              c.name as category_name
       FROM inventory inv
@@ -1997,7 +2795,7 @@ export function createApiRouter(io: SocketIOServer) {
   router.get('/inventory/products', getInventoryHandler);
   router.get('/admin/inventory', requireStaff, getInventoryHandler);
 
-  router.post(['/inventory/adjust', '/inventory/adjust/:productId'], requireStaff, (req: Request, res: Response) => {
+  router.post(['/inventory/adjust', '/inventory/adjust/:productId'], requireStaff, (req: AuthenticatedRequest, res: Response) => {
     const productId = req.params.productId || req.body.productId;
     const { delta, newStockQuantity, reason } = req.body;
 
@@ -2019,15 +2817,48 @@ export function createApiRouter(io: SocketIOServer) {
       [productId]
     );
 
-    if (inv && inv.stock_quantity <= inv.low_stock_threshold) {
-      const now = new Date().toISOString().replace('T', ' ').substring(0, 19);
-      const altId = `alt-ls-${Date.now()}`;
-      run(
-        `INSERT INTO alerts (id, type, severity, message, resolved, created_at)
-        VALUES (?, 'LOW_STOCK', 'warning', ?, 0, ?)`,
-        [altId, `Manual adjustment: "${inv.name}" is low stock (${inv.stock_quantity} left). Reason: ${reason || 'Audit'}`, now]
-      );
-      io.emit('inventory:low_stock', { productId, productName: inv.name, stockQuantity: inv.stock_quantity });
+    if (inv) {
+      const actor = req.user?.name || req.user?.email || 'staff';
+      recordAudit({
+        eventType: 'STOCK_ADJUSTED',
+        actor,
+        actorRole: req.user?.role || null,
+        source: 'inventory_adjust',
+        productId,
+        details: `Adjusted "${inv.name}" stock to ${inv.stock_quantity} (${reason || 'Manual adjustment'})`
+      });
+
+      if (inv.stock_quantity === 0) {
+        resolveAlertsByDedupeKey(`stock-low-${productId}`, actor);
+        createSystemAlert({
+          type: 'OUT_OF_STOCK',
+          severity: 'critical',
+          message: `Out of stock: "${inv.name}" has 0 remaining units. Reason: ${reason || 'Adjustment'}`,
+          productId,
+          dedupeKey: `stock-out-${productId}`,
+          io
+        });
+        io.emit('inventory:low_stock', { productId, productName: inv.name, stockQuantity: inv.stock_quantity });
+      } else if (inv.stock_quantity <= inv.low_stock_threshold) {
+        resolveAlertsByDedupeKey(`stock-out-${productId}`, actor);
+        createSystemAlert({
+          type: 'LOW_STOCK',
+          severity: 'warning',
+          message: `Low stock alert for "${inv.name}": ${inv.stock_quantity} remaining. Reason: ${reason || 'Audit'}`,
+          productId,
+          dedupeKey: `stock-low-${productId}`,
+          io
+        });
+        io.emit('inventory:low_stock', { productId, productName: inv.name, stockQuantity: inv.stock_quantity });
+      } else {
+        resolveAlertsByDedupeKey(`stock-low-${productId}`, actor);
+        resolveAlertsByDedupeKey(`stock-out-${productId}`, actor);
+      }
+      io.emit('inventory:updated', {
+        productId,
+        stockQuantity: inv.stock_quantity,
+        lowStockThreshold: inv.low_stock_threshold
+      });
     }
 
     return res.json({ success: true, newQuantity: inv?.stock_quantity });
@@ -2036,41 +2867,158 @@ export function createApiRouter(io: SocketIOServer) {
   // ==========================================
   // ALERTS & LOGS
   // ==========================================
-  router.get(['/alerts', '/warehouse/alerts'], (_req: Request, res: Response) => {
-    const alerts = query('SELECT * FROM alerts ORDER BY created_at DESC');
+  router.get(['/alerts', '/warehouse/alerts'], (req: Request, res: Response) => {
+    const { includeResolved } = req.query;
+    const alerts = includeResolved === 'false'
+      ? query('SELECT * FROM alerts WHERE resolved = 0 ORDER BY created_at DESC')
+      : query('SELECT * FROM alerts ORDER BY resolved ASC, created_at DESC');
     return res.json(alerts);
   });
 
-  router.all(['/alerts/:id/resolve', '/warehouse/alerts/:id/resolve'], requireStaff, (req: Request, res: Response) => {
+  router.get(['/alerts/unread-count', '/warehouse/alerts/unread-count'], (_req: Request, res: Response) => {
+    return res.json({ unreadCount: getUnreadAlertCount() });
+  });
+
+  router.post(['/alerts/:id/read', '/warehouse/alerts/:id/read'], requireStaff, (req: AuthenticatedRequest, res: Response) => {
     const { id } = req.params;
-    run('UPDATE alerts SET resolved = 1 WHERE id = ?', [id]);
-    return res.json({ success: true });
+    const now = nowSqlUtc();
+    run('UPDATE alerts SET is_read = 1, read_at = COALESCE(read_at, ?) WHERE id = ?', [now, id]);
+    return res.json({ success: true, unreadCount: getUnreadAlertCount() });
+  });
+
+  router.post(['/alerts/read-all', '/warehouse/alerts/read-all'], requireStaff, (_req: AuthenticatedRequest, res: Response) => {
+    const now = nowSqlUtc();
+    run('UPDATE alerts SET is_read = 1, read_at = COALESCE(read_at, ?) WHERE is_read = 0', [now]);
+    return res.json({ success: true, unreadCount: getUnreadAlertCount() });
+  });
+
+  router.all(['/alerts/:id/resolve', '/warehouse/alerts/:id/resolve'], requireStaff, (req: AuthenticatedRequest, res: Response) => {
+    const { id } = req.params;
+    const now = nowSqlUtc();
+    const actor = req.user?.name || req.user?.email || 'operator';
+    run(
+      'UPDATE alerts SET resolved = 1, is_read = 1, read_at = COALESCE(read_at, ?), resolved_at = ?, resolved_by = ? WHERE id = ?',
+      [now, now, actor, id]
+    );
+    recordAudit({
+      eventType: 'ALERT_RESOLVED',
+      actor,
+      actorRole: req.user?.role || null,
+      source: 'alerts_panel',
+      details: `Resolved system alert ${id}`
+    });
+    const unreadCount = getUnreadAlertCount();
+    io?.emit('alert:resolved', { id, unreadCount });
+    return res.json({ success: true, unreadCount });
   });
 
   router.get(['/logs', '/warehouse/audit-logs'], requireStaff, (_req: Request, res: Response) => {
-    const orderLogs = query<{ type: string; details: string; timestamp: string }>(`
-      SELECT 'ORDER_STATUS' as type, ('Order ' || order_id || ' -> ' || status || ' (' || COALESCE(note, '') || ')') as details, changed_at as timestamp
-      FROM order_status_history
-      ORDER BY changed_at DESC
-      LIMIT 60
-    `);
+    const getOrderProductSummary = (orderId?: string | null, productId?: string | null) => {
+      if (orderId) {
+        const rows = query<{ name: string; quantity: number }>(
+          `SELECT p.name, oi.quantity FROM order_items oi JOIN products p ON oi.product_id = p.id WHERE oi.order_id = ? ORDER BY oi.id ASC`,
+          [orderId]
+        );
+        if (rows.length === 1) return `${rows[0].name} (×${rows[0].quantity})`;
+        if (rows.length > 1) return `${rows[0].name} + ${rows.length - 1} more`;
+      }
+      if (productId) {
+        const hw = queryOne<{ name: string }>(`SELECT name FROM hardware_inventory WHERE id = ?`, [productId]);
+        if (hw) return hw.name;
+        const p = queryOne<{ name: string }>(`SELECT name FROM products WHERE id = ?`, [productId]);
+        if (p) return p.name;
+      }
+      return null;
+    };
 
-    const sortLogs = query<{ type: string; details: string; timestamp: string }>(`
-      SELECT 'SORTING' as type, ('Order ' || order_id || ' sorted to ' || assigned_bin || ' [' || sort_result || '] in ' || duration_ms || 'ms') as details, detected_at as timestamp
+    const auditLogs = query<{
+      id: string; timestamp: string; event_type: string; actor: string; source: string; order_id: string | null; bin_code: string | null; product_id: string | null; details: string;
+    }>(`
+      SELECT id, timestamp, event_type, actor, source, order_id, bin_code, product_id, details
+      FROM audit_logs
+      ORDER BY timestamp DESC
+      LIMIT 120
+    `).map(a => ({
+      id: a.id,
+      timestamp: a.timestamp,
+      type: a.event_type,
+      category: a.event_type,
+      source: a.source,
+      destination: a.bin_code ? getCanonicalBinByCode(a.bin_code)?.displayName || a.bin_code : '—',
+      entity_id: a.order_id || a.bin_code || a.product_id || a.id,
+      product_name: getOrderProductSummary(a.order_id, a.product_id),
+      result: a.event_type.includes('REJECTED') || a.event_type.includes('ERROR') || a.event_type.includes('DISCONNECTED')
+        ? 'Failed / Rejected'
+        : a.event_type.includes('DISPOSED') || a.event_type.includes('DISPOSAL')
+        ? 'Disposal'
+        : 'Recorded',
+      details: a.details,
+      actor: a.actor
+    }));
+
+    const disposalLogs = query<{
+      id: string; timestamp: string; order_id: string | null; parcel_id: string | null; source: string; reason: string; operator_id: string | null;
+    }>(`
+      SELECT id, created_at as timestamp, order_id, parcel_id, source, reason, operator_id
+      FROM disposal_events
+      ORDER BY created_at DESC
+      LIMIT 40
+    `).map(d => ({
+      id: d.id,
+      timestamp: d.timestamp,
+      type: 'DISPOSAL',
+      category: 'DISPOSAL_BIN_4',
+      source: d.source,
+      destination: 'Disposal',
+      entity_id: d.order_id || d.parcel_id || d.id,
+      product_name: getOrderProductSummary(d.order_id, null),
+      result: 'Routed to Disposal',
+      details: `[${d.source}] Routed to Disposal (Bin 4): ${d.reason}`,
+      actor: d.operator_id || 'Conveyor System'
+    }));
+
+    const orderLogs = query<{ id: string; order_id: string; status: string; note: string | null; changed_by: string | null; destination_city: string | null; timestamp: string }>(`
+      SELECT h.id, h.order_id, h.status, h.note, h.changed_by, o.destination_city, h.changed_at as timestamp
+      FROM order_status_history h
+      LEFT JOIN orders o ON h.order_id = o.id
+      ORDER BY h.changed_at DESC
+      LIMIT 60
+    `).map(o => ({
+      id: o.id,
+      timestamp: o.timestamp,
+      type: 'ORDER_STATUS',
+      category: 'ORDER_STATUS',
+      source: 'order_workflow',
+      destination: o.status === 'DISPOSED' ? 'Disposal' : (o.destination_city || '—'),
+      entity_id: o.order_id,
+      product_name: getOrderProductSummary(o.order_id, null),
+      result: o.status,
+      details: `Order ${o.order_id} -> ${o.status}${o.note ? ` (${o.note})` : ''}`,
+      actor: o.changed_by || 'System Engine'
+    }));
+
+    const sortLogs = query<{ id: string; order_id: string; assigned_bin: string; sort_result: string; duration_ms: number; timestamp: string }>(`
+      SELECT id, order_id, assigned_bin, sort_result, duration_ms, detected_at as timestamp
       FROM sorting_logs
       ORDER BY detected_at DESC
       LIMIT 40
-    `);
+    `).map(s => ({
+      id: s.id,
+      timestamp: s.timestamp,
+      type: 'SORTING',
+      category: 'SORTING',
+      source: 'arm_controller',
+      destination: s.assigned_bin || '—',
+      entity_id: s.order_id,
+      product_name: getOrderProductSummary(s.order_id, null),
+      result: s.sort_result,
+      details: `Order ${s.order_id} placed in ${s.assigned_bin} [${s.sort_result}] in ${s.duration_ms}ms`,
+      actor: 'Arm Controller'
+    }));
 
-    const machineLogs = query<{ type: string; details: string; timestamp: string }>(`
-      SELECT 'MACHINE' as type, ('ESP32: ' || esp32_status || ', Conveyor: ' || conveyor_status || ', Robot: ' || robot_status) as details, logged_at as timestamp
-      FROM machine_status_log
-      ORDER BY logged_at DESC
-      LIMIT 20
-    `);
-
-    const all = [...orderLogs, ...sortLogs, ...machineLogs].sort((a, b) => (b.timestamp > a.timestamp ? 1 : -1));
-    return res.json(all.slice(0, 100));
+    const all = [...auditLogs, ...disposalLogs, ...orderLogs, ...sortLogs]
+      .sort((a, b) => (b.timestamp > a.timestamp ? 1 : -1));
+    return res.json(all.slice(0, 180));
   });
 
   // ==========================================
@@ -2154,17 +3102,34 @@ export function createApiRouter(io: SocketIOServer) {
     `);
     const avgScanToSortedSec = Math.max(1, Math.round(scanToSortedRow?.avgDurationSec || 5));
 
-    const binsStats = query<{ label: string; parcel_count: number }>(`
-      SELECT label, parcel_count FROM bins ORDER BY bin_number ASC
+    const binsStats = query<{ id: string; bin_number: number; label: string; parcel_count: number; servo_preset_json: string }>(`
+      SELECT id, bin_number, label, parcel_count, servo_preset_json
+      FROM bins
+      WHERE is_active = 1 AND bin_number BETWEEN 1 AND 4
+      ORDER BY bin_number ASC
     `);
 
-    const destStats = query<{ city: string; bin: string; count: number; servoAngle: string }>(`
-      SELECT d.city, d.bin_label as bin, COUNT(o.id) as count, '45°' as servoAngle
-      FROM destinations d
-      LEFT JOIN orders o ON o.destination_city = d.city
-      GROUP BY d.id
-      ORDER BY count DESC
-    `);
+    const destStats = binsStats.map(b => {
+      let baseAngle = 90;
+      try {
+        baseAngle = JSON.parse(b.servo_preset_json || '{}').base ?? 90;
+      } catch {}
+      const orderCountRow = b.bin_number === 4
+        ? queryOne<{ count: number }>(
+            `SELECT (SELECT COUNT(*) FROM orders WHERE assigned_bin_id = 'bin-4' OR status = 'DISPOSED') +
+                    (SELECT COUNT(*) FROM disposal_events WHERE order_id IS NULL) as count`
+          )
+        : queryOne<{ count: number }>(
+            `SELECT COUNT(*) as count FROM orders WHERE upper(destination_city) = upper(?)`,
+            [b.label]
+          );
+      return {
+        city: b.label,
+        bin: `Bin ${b.bin_number} (${b.label})`,
+        count: orderCountRow?.count || 0,
+        servoAngle: `${baseAngle}°`
+      };
+    });
 
     // Real hourly distribution calculated from database orders
     const hourlyData = query<{ hour: string; count: number }>(`

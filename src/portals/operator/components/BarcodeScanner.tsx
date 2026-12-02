@@ -1,94 +1,214 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { BrowserQRCodeReader } from '@zxing/browser';
 import { apiFetch } from '../../../shared/lib/api';
+import { CameraStatusSnapshot } from '../../../shared/events';
+import { getCanonicalBinByCode } from '../../../shared/bins';
 import { useToast } from '../../../shared/store/toastContext';
 import {
-  Camera, CameraOff, CheckCircle2, XCircle, AlertTriangle, Loader2,
-  Scan, RefreshCw, ZapOff, Wifi, WifiOff
+  Camera,
+  CameraOff,
+  CheckCircle2,
+  XCircle,
+  AlertTriangle,
+  Loader2,
+  Scan
 } from 'lucide-react';
 import { Button } from '../../../shared/components/Button';
 
-interface ScanResult {
+export interface ScanResultPayload {
   result: string;
   parcelId?: string;
   orderId?: string;
-  bin?: { number: number; label: string; category: string };
+  productSummary?: string | null;
+  bin?: { number: number; label: string; category?: string; routeCode?: string };
+  dispatchState?: string;
+  bridgeOnline?: boolean;
   state?: string;
+  verificationStatus?: string;
+  expectedDestination?: string;
+  expectedCode?: string;
+  scannedDestination?: string;
+  scannedCode?: string;
   message: string;
 }
 
-interface BarcodeCannerProps {
-  onScanResult?: (result: ScanResult) => void;
+interface BarcodeScannerProps {
+  onScanResult?: (result: ScanResultPayload) => void;
+  activeOrderId?: string | null;
+  expectedDestination?: string | null;
+  expectedCode?: string | null;
+  boxPresent?: boolean;
   autoStart?: boolean;
+  reportedCameraStatus?: CameraStatusSnapshot | null;
+  onCameraStatusSynced?: (camera: CameraStatusSnapshot) => void;
 }
 
-export const BarcodeScanner: React.FC<BarcodeCannerProps> = ({
+const DUPLICATE_COOLDOWN_MS = 5000;
+
+export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
   onScanResult,
-  autoStart = false
+  activeOrderId = null,
+  expectedDestination = null,
+  expectedCode = null,
+  boxPresent = false,
+  autoStart = false,
+  reportedCameraStatus,
+  onCameraStatusSynced
 }) => {
   const { showToast } = useToast();
   const videoRef = useRef<HTMLVideoElement>(null);
   const readerRef = useRef<BrowserQRCodeReader | null>(null);
   const controlsRef = useRef<any>(null);
+  const lastScannedRef = useRef<{ payload: string; at: number }>({ payload: '', at: 0 });
+  const isSubmittingRef = useRef(false);
+  const lastCameraReportedRef = useRef<string>('');
+  const boxPresentRef = useRef(boxPresent);
+
+  useEffect(() => {
+    boxPresentRef.current = boxPresent;
+  }, [boxPresent]);
 
   const [isActive, setIsActive] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
-  const [lastResult, setLastResult] = useState<ScanResult | null>(null);
-  const [lastPayload, setLastPayload] = useState('');
-  const [scanCount, setScanCount] = useState(0);
+  const [lastResult, setLastResult] = useState<ScanResultPayload | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedDevice, setSelectedDevice] = useState('');
-
-  // Manual entry
   const [manualPayload, setManualPayload] = useState('');
 
-  // Initialize reader
-  useEffect(() => {
-    readerRef.current = new BrowserQRCodeReader();
-
-    // Enumerate cameras
-    if (!navigator?.mediaDevices?.enumerateDevices) {
-      setError('Camera API is not supported in this browser. Use manual entry below.');
-      return;
-    }
-
-    BrowserQRCodeReader.listVideoInputDevices().then(devs => {
-      setDevices(devs);
-      if (devs && devs.length > 0) {
-        // Prefer rear camera
-        const rear = devs.find(d =>
-          d.label.toLowerCase().includes('back') ||
-          d.label.toLowerCase().includes('rear') ||
-          d.label.toLowerCase().includes('environment')
-        );
-        setSelectedDevice(rear?.deviceId || devs[0].deviceId);
-      } else {
-        setError('No camera found. Connect a webcam or use manual entry below.');
-      }
-    }).catch(err => {
-      console.warn('[Scanner] Failed to list cameras:', err);
-      setError('No camera found. Connect a webcam or use manual entry below.');
-    });
-
-    return () => {
-      stopScanning();
-    };
-  }, []);
-
-  useEffect(() => {
-    if (autoStart && selectedDevice && !isActive) {
-      startScanning();
-    }
-  }, [selectedDevice, autoStart]);
+  const reportCameraStatus = useCallback(
+    async (
+      status: 'ACTIVE' | 'READY' | 'DISCONNECTED' | 'ERROR' | 'UNKNOWN',
+      errMsg?: string | null,
+      deviceLabel?: string | null
+    ) => {
+      const fingerprint = `${status}:${errMsg || ''}:${deviceLabel || ''}`;
+      if (lastCameraReportedRef.current === fingerprint) return;
+      lastCameraReportedRef.current = fingerprint;
+      try {
+        const res = await apiFetch<{ camera?: CameraStatusSnapshot }>('/operator/camera-status', {
+          method: 'POST',
+          body: JSON.stringify({ status, error: errMsg || null, deviceLabel: deviceLabel || null })
+        });
+        if (res?.camera && onCameraStatusSynced) {
+          onCameraStatusSynced(res.camera);
+        }
+      } catch {}
+    },
+    [onCameraStatusSynced]
+  );
 
   const stopScanning = useCallback(() => {
     if (controlsRef.current) {
-      controlsRef.current.stop();
+      try {
+        controlsRef.current.stop();
+      } catch {}
       controlsRef.current = null;
     }
     setIsActive(false);
-  }, []);
+    if (devices.length > 0) {
+      const dev = devices.find(d => d.deviceId === selectedDevice);
+      reportCameraStatus('READY', null, dev?.label || null);
+    } else {
+      reportCameraStatus('DISCONNECTED', 'No physical camera connected.');
+    }
+  }, [devices, selectedDevice, reportCameraStatus]);
+
+  useEffect(() => {
+    readerRef.current = new BrowserQRCodeReader();
+
+    if (typeof navigator === 'undefined' || !navigator?.mediaDevices?.enumerateDevices) {
+      const msg = 'Browser camera API is unavailable here. Connect camera in HTTPS/localhost browser or use manual QR fallback.';
+      setError(msg);
+      reportCameraStatus('DISCONNECTED', msg);
+      return;
+    }
+
+    BrowserQRCodeReader.listVideoInputDevices()
+      .then(devs => {
+        setDevices(devs || []);
+        if (devs && devs.length > 0) {
+          const rear = devs.find(
+            d =>
+              d.label.toLowerCase().includes('usb') ||
+              d.label.toLowerCase().includes('back') ||
+              d.label.toLowerCase().includes('rear') ||
+              d.label.toLowerCase().includes('environment')
+          );
+          const chosen = rear || devs[0];
+          setSelectedDevice(chosen.deviceId);
+          setError(null);
+          reportCameraStatus('READY', null, chosen.label || 'Inspection Camera');
+        } else {
+          const msg = 'No physical camera found. Connect USB inspection camera or use manual QR fallback.';
+          setError(msg);
+          reportCameraStatus('DISCONNECTED', msg);
+        }
+      })
+      .catch(() => {
+        const msg = 'Unable to access connected camera devices.';
+        setError(msg);
+        reportCameraStatus('DISCONNECTED', msg);
+      });
+
+    return () => {
+      if (controlsRef.current) {
+        try {
+          controlsRef.current.stop();
+        } catch {}
+        controlsRef.current = null;
+      }
+    };
+  }, [reportCameraStatus]);
+
+  const submitScan = useCallback(
+    async (payload: string, source: 'browser_camera' | 'manual') => {
+      if (isSubmittingRef.current) return;
+      isSubmittingRef.current = true;
+      const startMs = performance.now();
+
+      try {
+        const bodyPayload: Record<string, any> = {
+          payload,
+          source,
+          decodeMs: Math.round(performance.now() - startMs)
+        };
+        if (activeOrderId) {
+          bodyPayload.orderId = activeOrderId;
+        }
+        if (boxPresentRef.current) {
+          bodyPayload.boxPresent = true;
+        }
+
+        const res = await apiFetch<ScanResultPayload>('/warehouse/scan', {
+          method: 'POST',
+          body: JSON.stringify(bodyPayload)
+        });
+
+        setLastResult(res);
+
+        if (res.result === 'ACCEPTED') {
+          showToast(
+            `${res.productSummary || res.parcelId || 'Parcel'} → ${res.bin?.label || 'Destination'}`,
+            res.bridgeOnline === false ? 'warning' : 'success'
+          );
+        } else if (res.result === 'DISPOSABLE_FALLBACK') {
+          showToast(`Routed to Disposal: ${res.message}`, 'warning');
+        } else if (res.result === 'DUPLICATE') {
+          showToast(`Duplicate scan ignored (${res.parcelId})`, 'info');
+        } else {
+          showToast(`Scan ${res.result}: ${res.message}`, 'error');
+        }
+
+        onScanResult?.(res);
+      } catch (err: any) {
+        showToast(`Scan error: ${err.message}`, 'error');
+      } finally {
+        isSubmittingRef.current = false;
+      }
+    },
+    [activeOrderId, onScanResult, showToast]
+  );
 
   const startScanning = useCallback(async () => {
     if (!readerRef.current || !videoRef.current) return;
@@ -99,223 +219,248 @@ export const BarcodeScanner: React.FC<BarcodeCannerProps> = ({
       const controls = await readerRef.current.decodeFromVideoDevice(
         selectedDevice || undefined,
         videoRef.current,
-        (result, err) => {
-          if (result) {
-            const payload = result.getText();
-            // Deduplicate rapid-fire reads of the same code
-            if (payload && payload !== lastPayload) {
-              setLastPayload(payload);
-              handleScan(payload);
-            }
+        result => {
+          if (!result) return;
+          const payload = result.getText()?.trim();
+          if (!payload) return;
+
+          const now = Date.now();
+          if (
+            lastScannedRef.current.payload === payload &&
+            now - lastScannedRef.current.at < DUPLICATE_COOLDOWN_MS
+          ) {
+            return;
           }
-          // err is expected when no code is visible — ignore
+
+          lastScannedRef.current = { payload, at: now };
+          submitScan(payload, 'browser_camera');
         }
       );
 
       controlsRef.current = controls;
       setIsActive(true);
-    } catch (err: any) {
-      console.error('[Scanner] Start failed:', err);
-      if (err.name === 'NotAllowedError') {
-        setError('Camera permission denied. Please allow camera access in browser settings.');
-      } else if (err.name === 'NotFoundError') {
-        setError('No camera found. Connect a webcam or use manual entry.');
-      } else {
-        setError(`Camera error: ${err.message}`);
+      const dev = devices.find(d => d.deviceId === selectedDevice);
+      reportCameraStatus('ACTIVE', null, dev?.label || 'USB Inspection Camera');
+      if (activeOrderId) {
+        apiFetch('/operator/labels/scanning-state', {
+          method: 'POST',
+          body: JSON.stringify({ orderId: activeOrderId, status: 'SCANNING' })
+        }).catch(() => {});
       }
+    } catch (err: any) {
+      let msg = `Camera error: ${err.message || 'Unable to start stream'}`;
+      let reportState: 'DISCONNECTED' | 'ERROR' = 'ERROR';
+      if (err.name === 'NotAllowedError') {
+        msg = 'Camera permission denied. Allow camera access in browser settings.';
+      } else if (err.name === 'NotFoundError') {
+        msg = 'No inspection camera connected.';
+        reportState = 'DISCONNECTED';
+      }
+      setError(msg);
+      reportCameraStatus(reportState, msg);
     } finally {
       setIsLoading(false);
     }
-  }, [selectedDevice, lastPayload]);
+  }, [selectedDevice, devices, activeOrderId, reportCameraStatus, submitScan]);
 
-  const handleScan = async (payload: string) => {
-    const startMs = performance.now();
-
-    try {
-      const res = await apiFetch<ScanResult>('/warehouse/scan', {
-        method: 'POST',
-        body: JSON.stringify({
-          payload,
-          source: 'browser_camera',
-          decodeMs: Math.round(performance.now() - startMs)
-        })
-      });
-
-      setLastResult(res);
-      setScanCount(c => c + 1);
-
-      if (res.result === 'ACCEPTED') {
-        showToast(`✓ Parcel ${res.parcelId || ''} accepted → ${res.bin?.label || 'BIN'}`, 'success');
-      } else if (res.result === 'DISPOSABLE_FALLBACK') {
-        showToast(`⚠ Fallback: ${res.message}`, 'warning');
-      } else if (res.result === 'DUPLICATE') {
-        showToast(`Already scanned: ${res.parcelId}`, 'info');
-      } else {
-        showToast(`Scan ${res.result}: ${res.message}`, 'error');
-      }
-
-      if (onScanResult) onScanResult(res);
-    } catch (err: any) {
-      showToast(`Scan API error: ${err.message}`, 'error');
+  useEffect(() => {
+    if (autoStart && selectedDevice && !isActive) {
+      startScanning();
     }
-  };
+  }, [selectedDevice, autoStart, isActive, startScanning]);
 
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!manualPayload.trim()) return;
-    handleScan(manualPayload.trim());
+    const cleaned = manualPayload.trim();
+    if (!cleaned) return;
+    submitScan(cleaned, 'manual');
     setManualPayload('');
   };
 
-  const resultIcon = lastResult ? {
-    ACCEPTED: <CheckCircle2 className="w-5 h-5 text-emerald-500" />,
-    DUPLICATE: <AlertTriangle className="w-5 h-5 text-amber-500" />,
-    INVALID_FORMAT: <XCircle className="w-5 h-5 text-red-500" />,
-    BAD_CHECKSUM: <XCircle className="w-5 h-5 text-red-500" />,
-    UNKNOWN_PARCEL: <XCircle className="w-5 h-5 text-red-500" />,
-    WRONG_STATE: <AlertTriangle className="w-5 h-5 text-amber-500" />,
-    BUSY: <ZapOff className="w-5 h-5 text-orange-500" />,
-    DISPOSABLE_FALLBACK: <AlertTriangle className="w-5 h-5 text-amber-500" />,
-    REJECTED: <XCircle className="w-5 h-5 text-red-500" />,
-  }[lastResult.result] || null : null;
+  // Authoritative unified camera status so Conveyor UI & Header never disagree
+  const syncedStatus = isActive
+    ? 'ACTIVE'
+    : reportedCameraStatus?.status && reportedCameraStatus.status !== 'UNKNOWN'
+    ? reportedCameraStatus.status
+    : devices.length > 0
+    ? 'READY'
+    : 'DISCONNECTED';
+
+  const resultBinSpec = lastResult?.bin?.label ? getCanonicalBinByCode(lastResult.bin.label) : null;
 
   return (
-    <div className="space-y-4">
-      {/* Camera viewport */}
-      <div className="relative bg-zinc-950 rounded-xl overflow-hidden border border-zinc-800" style={{ minHeight: 280 }}>
+    <div className="space-y-3.5">
+      {activeOrderId && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-stone-50 border border-stone-200 text-xs">
+          <span className="font-mono font-semibold text-zinc-800">
+            Active Order: {activeOrderId}
+          </span>
+          <span className="font-mono text-teal-800 bg-teal-50 border border-teal-200 px-2 py-0.5 rounded font-semibold">
+            Expected: {expectedDestination || 'UNROUTABLE'}{expectedCode ? ` (${expectedCode})` : ''}
+          </span>
+        </div>
+      )}
+      {/* Focused Conveyor Scan Zone Viewport */}
+      <div className="relative bg-zinc-950 rounded-lg overflow-hidden border border-zinc-800" style={{ minHeight: 230 }}>
         <video
           ref={videoRef}
           className={`w-full h-auto ${isActive ? '' : 'hidden'}`}
-          style={{ maxHeight: 360 }}
+          style={{ maxHeight: 300 }}
           muted
           playsInline
         />
 
         {!isActive && !isLoading && (
-          <div className="flex flex-col items-center justify-center py-16 px-4 text-center text-zinc-500 space-y-3">
-            <CameraOff className={`w-10 h-10 ${devices.length === 0 ? 'text-amber-500/80' : 'text-zinc-500'} stroke-1`} />
+          <div className="flex flex-col items-center justify-center py-12 px-4 text-center text-zinc-400 space-y-3">
+            <CameraOff
+              className={`w-9 h-9 ${syncedStatus === 'READY' ? 'text-teal-400' : 'text-red-400'} stroke-1`}
+            />
             <div className="space-y-1">
-              <p className="text-xs font-semibold text-zinc-300">
-                {devices.length === 0 ? 'No camera found' : 'Camera not active'}
+              <p className="text-xs font-semibold text-zinc-100">
+                {syncedStatus === 'READY'
+                  ? 'Inspection Camera Ready'
+                  : syncedStatus === 'ERROR'
+                  ? 'Inspection Camera Error'
+                  : 'Camera Not Connected'}
               </p>
-              <p className="text-[11px] text-zinc-500 max-w-xs">
-                {devices.length === 0
-                  ? 'No physical webcam detected. Connect a camera or use manual barcode entry below.'
-                  : 'Click below to start the camera viewfinder'}
+              <p className="text-[11px] text-zinc-400 max-w-xs">
+                {syncedStatus === 'READY'
+                  ? 'Start camera stream to decode parcel QR labels inside the conveyor scan zone.'
+                  : 'Connect an inspection webcam for optical decoding, or paste a QR payload below.'}
               </p>
             </div>
             <Button
-              variant={devices.length === 0 ? 'secondary' : 'teal'}
+              variant={syncedStatus === 'READY' ? 'teal' : 'secondary'}
               size="sm"
               onClick={startScanning}
               icon={<Camera className="w-3.5 h-3.5" />}
             >
-              {devices.length === 0 ? 'Retry Camera Detection' : 'Start Camera'}
+              {syncedStatus === 'READY' ? 'Start Scan Camera' : 'Retry Camera Check'}
             </Button>
           </div>
         )}
 
         {isLoading && (
-          <div className="absolute inset-0 flex items-center justify-center bg-zinc-950/80">
-            <Loader2 className="w-8 h-8 text-teal-500 animate-spin" />
+          <div className="absolute inset-0 flex items-center justify-center bg-zinc-950/85">
+            <Loader2 className="w-7 h-7 text-teal-500 animate-spin" />
           </div>
         )}
 
-        {/* Scan overlay crosshair */}
+        {/* Conveyor Parcel QR Scan Zone Target Box */}
         {isActive && (
-          <div className="absolute inset-0 pointer-events-none">
-            <div className="absolute inset-8 border-2 border-teal-500/40 rounded-lg">
-              <div className="absolute top-0 left-0 w-8 h-8 border-t-2 border-l-2 border-teal-400 rounded-tl" />
-              <div className="absolute top-0 right-0 w-8 h-8 border-t-2 border-r-2 border-teal-400 rounded-tr" />
-              <div className="absolute bottom-0 left-0 w-8 h-8 border-b-2 border-l-2 border-teal-400 rounded-bl" />
-              <div className="absolute bottom-0 right-0 w-8 h-8 border-b-2 border-r-2 border-teal-400 rounded-br" />
-            </div>
-            {/* Scanning animation line */}
-            <div className="absolute left-10 right-10 h-0.5 bg-teal-400/60 animate-pulse" style={{ top: '50%' }} />
-          </div>
-        )}
-
-        {/* Status bar */}
-        {isActive && (
-          <div className="absolute bottom-0 left-0 right-0 bg-gradient-to-t from-zinc-950/90 to-transparent px-3 py-2">
-            <div className="flex items-center justify-between text-[10px]">
-              <div className="flex items-center gap-1.5 text-teal-400">
-                <Scan className="w-3 h-3 animate-pulse" />
-                <span>Scanning...</span>
-              </div>
-              <span className="text-zinc-500">{scanCount} scans</span>
+          <div className="absolute inset-0 pointer-events-none flex items-center justify-center p-8">
+            <div className="w-full h-full border border-teal-500/60 rounded relative">
+              <div className="absolute top-0 left-0 w-5 h-5 border-t-2 border-l-2 border-teal-400" />
+              <div className="absolute top-0 right-0 w-5 h-5 border-t-2 border-r-2 border-teal-400" />
+              <div className="absolute bottom-0 left-0 w-5 h-5 border-b-2 border-l-2 border-teal-400" />
+              <div className="absolute bottom-0 right-0 w-5 h-5 border-b-2 border-r-2 border-teal-400" />
+              <span className="absolute top-2 left-2 bg-zinc-950/90 text-teal-300 text-[10px] font-mono px-2 py-0.5 rounded border border-teal-800/60">
+                QR SCAN ZONE
+              </span>
             </div>
           </div>
         )}
       </div>
 
-      {/* Controls */}
-      <div className="flex items-center gap-2 flex-wrap">
-        {isActive ? (
-          <Button variant="secondary" size="sm" onClick={stopScanning} icon={<CameraOff className="w-3.5 h-3.5" />}>
-            Stop Camera
-          </Button>
-        ) : (
-          <Button variant="teal" size="sm" onClick={startScanning} disabled={isLoading} icon={<Camera className="w-3.5 h-3.5" />}>
-            {isLoading ? 'Starting...' : 'Start Camera'}
-          </Button>
-        )}
+      {/* Camera Start / Stop & Device Picker */}
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <div className="flex items-center gap-2 flex-wrap">
+          {isActive ? (
+            <Button variant="secondary" size="sm" onClick={stopScanning} icon={<CameraOff className="w-3.5 h-3.5" />}>
+              Stop Camera
+            </Button>
+          ) : (
+            <Button variant="teal" size="sm" onClick={startScanning} disabled={isLoading} icon={<Camera className="w-3.5 h-3.5" />}>
+              {isLoading ? 'Starting...' : 'Start Camera'}
+            </Button>
+          )}
 
-        {devices.length > 1 && (
-          <select
-            value={selectedDevice}
-            onChange={e => { setSelectedDevice(e.target.value); if (isActive) { stopScanning(); setTimeout(startScanning, 200); } }}
-            className="text-xs h-8 px-2 bg-white border border-zinc-300 rounded-lg text-zinc-900"
-          >
-            {devices.map(d => (
-              <option key={d.deviceId} value={d.deviceId}>{d.label || `Camera ${d.deviceId.slice(0, 8)}`}</option>
-            ))}
-          </select>
-        )}
+          {devices.length > 1 && (
+            <select
+              value={selectedDevice}
+              onChange={e => {
+                setSelectedDevice(e.target.value);
+                if (isActive) {
+                  stopScanning();
+                  setTimeout(startScanning, 200);
+                }
+              }}
+              className="text-xs h-8 px-2 bg-white border border-stone-300 rounded-lg text-zinc-900"
+            >
+              {devices.map(d => (
+                <option key={d.deviceId} value={d.deviceId}>
+                  {d.label || `Camera ${d.deviceId.slice(0, 8)}`}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+
+        <span className="text-[11px] font-mono text-zinc-500">5s duplicate filter</span>
       </div>
 
-      {/* Error display */}
+      {/* Truthful Camera Error Display */}
       {error && (
-        <div className="bg-red-50 border border-red-200 rounded-xl p-3 text-xs text-red-800 flex items-start gap-2">
-          <XCircle className="w-4 h-4 shrink-0 mt-0.5" />
+        <div className="bg-red-50 border border-red-200 rounded-lg p-3 text-xs text-red-800 flex items-start gap-2">
+          <XCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
           <span>{error}</span>
         </div>
       )}
 
-      {/* Last scan result */}
+      {/* Concise Last Scan Outcome */}
       {lastResult && (
-        <div className={`p-3 rounded-xl border text-xs ${
-          lastResult.result === 'ACCEPTED'
-            ? 'bg-emerald-50 border-emerald-200'
-            : lastResult.result === 'DUPLICATE'
-            ? 'bg-amber-50 border-amber-200'
-            : 'bg-red-50 border-red-200'
-        }`}>
-          <div className="flex items-center gap-2 mb-1">
-            {resultIcon}
-            <span className="font-bold">{lastResult.result}</span>
-            {lastResult.parcelId && <span className="font-mono text-zinc-600">({lastResult.parcelId})</span>}
+        <div
+          className={`p-3 rounded-lg border text-xs ${
+            lastResult.result === 'ACCEPTED'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+              : lastResult.result === 'DUPLICATE'
+              ? 'bg-amber-50 border-amber-200 text-amber-950'
+              : 'bg-red-50 border-red-200 text-red-950'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2 mb-1">
+            <div className="flex items-center gap-1.5 font-semibold">
+              {lastResult.result === 'ACCEPTED' ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+              ) : lastResult.result === 'DUPLICATE' ? (
+                <AlertTriangle className="w-4 h-4 text-amber-600" />
+              ) : (
+                <XCircle className="w-4 h-4 text-red-600" />
+              )}
+              <span>
+                {lastResult.verificationStatus === 'VERIFIED' || lastResult.result === 'ACCEPTED'
+                  ? `VERIFIED${lastResult.scannedCode ? ` (${lastResult.scannedCode})` : ''}`
+                  : lastResult.verificationStatus === 'DESTINATION_MISMATCH'
+                  ? 'DESTINATION MISMATCH'
+                  : lastResult.result === 'DISPOSABLE_FALLBACK'
+                  ? 'Disposal Route'
+                  : lastResult.result}
+              </span>
+            </div>
+            {resultBinSpec && (
+              <span className={`px-2 py-0.5 rounded border text-[11px] font-semibold ${resultBinSpec.color.badgeClass}`}>
+                {resultBinSpec.displayName}
+              </span>
+            )}
           </div>
-          <p className="text-zinc-700">{lastResult.message}</p>
-          {lastResult.bin && (
-            <p className="font-mono text-teal-800 mt-1">
-              → Route to {lastResult.bin.label} ({lastResult.bin.category})
-            </p>
+          {lastResult.productSummary && (
+            <p className="font-semibold text-zinc-900">{lastResult.productSummary}</p>
           )}
+          <p className="text-zinc-700 mt-0.5">{lastResult.message}</p>
         </div>
       )}
 
-      {/* Manual entry fallback */}
+      {/* Manual QR Payload Fallback */}
       <form onSubmit={handleManualSubmit} className="flex gap-2">
         <input
           type="text"
           value={manualPayload}
           onChange={e => setManualPayload(e.target.value)}
-          placeholder="Manual: paste QR payload (PF1.PF-YYMMDD-NNNN.mac10)"
-          className="flex-1 h-8 px-3 text-xs bg-white border border-zinc-300 rounded-lg font-mono text-zinc-900 placeholder:text-zinc-400"
+          placeholder="Manual QR payload (PF1....)"
+          className="flex-1 min-w-0 h-8 px-3 text-xs bg-white border border-stone-300 rounded-lg font-mono text-zinc-900 placeholder:text-zinc-400 focus:outline-none focus:border-teal-600"
         />
-        <Button type="submit" variant="secondary" size="sm" icon={<Scan className="w-3 h-3" />}>
-          Submit
+        <Button type="submit" variant="secondary" size="sm" icon={<Scan className="w-3.5 h-3.5" />}>
+          Submit QR
         </Button>
       </form>
     </div>

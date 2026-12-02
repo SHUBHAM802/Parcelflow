@@ -19,6 +19,7 @@ export interface Category {
 
 export interface Product {
   id: string;
+  sku?: string;
   name: string;
   category_id: string;
   category_name?: string;
@@ -65,20 +66,37 @@ export interface Address {
 }
 
 export type OrderStatus =
+  | 'ORDER_PLACED'
   | 'PLACED'
   | 'CONFIRMED'
+  | 'OPERATOR_QUEUE'
   | 'PICKING'
   | 'PICKED'
+  | 'QR_GENERATED'
+  | 'QR_ATTACHED'
   | 'PACKING'
   | 'PACKED'
+  | 'CONVEYOR_READY'
   | 'ON_CONVEYOR'
   | 'IR1_DETECTED'
+  | 'QR_SCANNING'
   | 'SCANNING'
+  | 'QR_VERIFIED'
+  | 'SCANNED'
   | 'ROUTE_IDENTIFIED'
   | 'DETECTED'
   | 'AT_PICK_POINT'
+  | 'ROBOT_READY'
+  | 'ROBOT_COMMAND_ACCEPTED'
+  | 'ROBOT_PICKING'
+  | 'ROBOT_MOVING_TO_BIN'
+  | 'ROBOT_PLACING'
   | 'SORTING'
   | 'SORTED'
+  | 'COMPLETED'
+  | 'EXCEPTION'
+  | 'REJECTED'
+  | 'DISPOSAL'
   | 'DISPOSED'
   | 'DISPATCHED'
   | 'DELIVERED'
@@ -105,6 +123,7 @@ export interface Order {
   gst_amount: number;
   total_amount: number;
   assigned_bin?: string | null;
+  assigned_bin_id?: string | null;
   created_at: string;
   updated_at: string;
   item_count?: number;
@@ -121,12 +140,19 @@ export interface Order {
   primary_rack_location?: string;
   picking_status?: string;
   packing_status?: string;
+  items_summary?: string | null;
+  parcel_id?: string | null;
+  label_payload?: string | null;
+  label_print_count?: number;
+  first_printed_at?: string | null;
+  last_printed_at?: string | null;
 }
 
 export interface OrderItem {
   id: string;
   order_id: string;
   product_id: string;
+  sku?: string;
   name: string;
   image_url: string;
   quantity: number;
@@ -217,10 +243,39 @@ export interface MachineState {
 
 export interface AlertItem {
   id: string;
-  type: 'LOW_STOCK' | 'MACHINE_OFFLINE' | 'SORT_FAILED';
+  type:
+    | 'LOW_STOCK'
+    | 'OUT_OF_STOCK'
+    | 'DISPOSAL_DETECTED'
+    | 'CAMERA_DISCONNECTED'
+    | 'HARDWARE_ERROR'
+    | 'MACHINE_OFFLINE'
+    | 'SENSOR_FAULT'
+    | 'SORT_FAILED'
+    | 'SCAN_TIMEOUT'
+    | string;
   severity: 'info' | 'warning' | 'critical';
   message: string;
   resolved: number;
+  is_read?: number;
+  read_at?: string | null;
+  resolved_at?: string | null;
+  resolved_by?: string | null;
+  order_id?: string | null;
+  product_id?: string | null;
+  created_at: string;
+}
+
+export interface DisposalEvent {
+  id: string;
+  order_id: string | null;
+  parcel_id: string | null;
+  bin_id: string;
+  source: string;
+  reason: string;
+  raw_payload?: string | null;
+  operator_id?: string | null;
+  device_id?: string | null;
   created_at: string;
 }
 
@@ -239,6 +294,46 @@ export interface WarehouseQueue {
   ready: Order[];
   conveyor: Order[];
   dispatched: Order[];
+  disposed?: Order[];
+}
+
+export interface HardwareComponentItem {
+  id: string;
+  name: string;
+  category: 'Controllers' | 'Sensors' | 'Motor Drivers' | 'Motors & Servos' | 'Power' | 'Wiring & Accessories';
+  part_number: string;
+  verified_quantity: number | null;
+  spare_quantity: number | null;
+  usage_status: 'IN_USE' | 'SPARE' | 'FAULTY' | 'UNCONFIRMED';
+  location: string;
+  pin_mapping: string;
+  notes: string;
+  updated_at: string;
+}
+
+export interface OperatorDashboardSummary {
+  ordersToday: number;
+  packingPendingCount: number;
+  packedReadyCount: number;
+  labelsPrintedTotal: number;
+  labelsPendingCount: number;
+  labelsEligibleTotal?: number;
+  labelsPrintedReadyCount?: number;
+  labelsBlockedCount?: number;
+  sortedToday: number;
+  disposalCount: number;
+  bins: Bin[];
+  recentOrders: Order[];
+  recentActivity: Array<{
+    id: string;
+    timestamp: string;
+    parcelId: string | null;
+    orderId: string | null;
+    productSummary: string | null;
+    scanResult: string;
+    destination: string;
+    routingState: string;
+  }>;
 }
 
 export interface DashboardData {
@@ -341,9 +436,14 @@ export interface Parcel {
 export interface ScanEvent {
   id: string;
   parcel_id: string | null;
+  order_id?: string | null;
+  product_summary?: string | null;
+  destination_label?: string | null;
+  routing_state?: string | null;
+  command_status?: string | null;
   raw_payload: string;
   source: 'browser_camera' | 'python_camera' | 'manual' | 'simulator';
-  result: 'ACCEPTED' | 'DUPLICATE' | 'INVALID_FORMAT' | 'BAD_CHECKSUM' | 'UNKNOWN_PARCEL' | 'WRONG_STATE' | 'BUSY' | 'REJECTED';
+  result: 'ACCEPTED' | 'DUPLICATE' | 'INVALID_FORMAT' | 'BAD_CHECKSUM' | 'UNKNOWN_PARCEL' | 'WRONG_STATE' | 'BUSY' | 'DISPOSABLE_FALLBACK' | 'REJECTED';
   reason: string | null;
   operator_id: string | null;
   device_id: string | null;
@@ -374,4 +474,85 @@ export interface PipelineFault {
   created_at: string;
   acked_at: string | null;
   acked_by: string | null;
+}
+
+export type ChecklistStepStatus = 'verified' | 'processing' | 'fault' | 'pending';
+
+export interface ParcelProgressStep {
+  key: string;
+  label: string;
+  status: ChecklistStepStatus;
+  timestamp: string | null;
+  source: string | null;
+  parcelId: string | null;
+  result: string | null;
+  detail?: string | null;
+}
+
+export interface ParcelProgressReport {
+  orderId: string | null;
+  parcelId: string | null;
+  productSummary: string | null;
+  sku: string | null;
+  quantity: number;
+  destination: string;
+  binNumber: number | null;
+  binLabel: string;
+  orderStatus: string | null;
+  parcelStatus: string | null;
+  qrPayload: string | null;
+  qrVerified: boolean;
+  isDisposal: boolean;
+  disposalReason?: string | null;
+  steps: ParcelProgressStep[];
+}
+
+export type DestinationVerificationStatus =
+  | 'NOT_SCANNED'
+  | 'SCANNING'
+  | 'VERIFIED'
+  | 'DESTINATION_MISMATCH'
+  | 'SCAN_ERROR';
+
+export interface FixedDestinationLabelCard {
+  binId: 'bin-1' | 'bin-2' | 'bin-3';
+  binNumber: 1 | 2 | 3;
+  destination: 'Pune' | 'Maharashtra' | 'Delhi';
+  payload: 'PUNE' | 'MAHARASHTRA' | 'DELHI';
+  code: 'PN' | 'MH' | 'DEL';
+  imageUrl: string;
+  status: DestinationVerificationStatus;
+  isExpectedForActiveOrder: boolean;
+  verifiedAt?: string | null;
+  message?: string | null;
+}
+
+export interface DestinationVerificationCandidateOrder {
+  id: string;
+  destination_city: string;
+  expectedDestination: string | null;
+  expectedCode: string | null;
+  status: string;
+  customer_name: string | null;
+  productSummary: string | null;
+  parcel_id?: string | null;
+}
+
+export interface DestinationVerificationState {
+  activeOrder: DestinationVerificationCandidateOrder | null;
+  candidateOrders: DestinationVerificationCandidateOrder[];
+  verification: {
+    orderId: string | null;
+    expectedDestination: string | null;
+    expectedCode: string | null;
+    scannedPayload: string | null;
+    scannedDestination: string | null;
+    scannedCode: string | null;
+    status: DestinationVerificationStatus;
+    scanSource: string | null;
+    message: string | null;
+    verifiedAt: string | null;
+    updatedAt: string | null;
+  };
+  labels: FixedDestinationLabelCard[];
 }

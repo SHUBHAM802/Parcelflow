@@ -1,6 +1,7 @@
 import crypto from 'crypto';
-import { query, queryOne, run, transaction } from '../db';
+import { queryOne, run, transaction } from '../db';
 import { getConfig } from '../config';
+import { getCanonicalBinByCode, normalizeFixedDestinationPayload, resolveSortableBinForDestination } from '../../shared/bins';
 
 // ────────────────────────────────────────────────────────────
 // Parcel ID generation: PF-YYMMDD-NNNN (NNNN resets daily)
@@ -12,17 +13,25 @@ function generateParcelId(): string {
   const dd = String(now.getDate()).padStart(2, '0');
   const datePrefix = `PF-${yy}${mm}${dd}`;
 
-  // Count existing parcels with today's prefix
+  // Count existing parcels with today's prefix (plus uniqueness guard)
   const count = queryOne<{ cnt: number }>(
     "SELECT COUNT(*) as cnt FROM parcels WHERE id LIKE ?",
     [`${datePrefix}-%`]
   );
-  const seq = (count?.cnt || 0) + 1;
-  return `${datePrefix}-${String(seq).padStart(4, '0')}`;
+  let seq = (count?.cnt || 0) + 1;
+  let candidate = `${datePrefix}-${String(seq).padStart(4, '0')}`;
+  while (queryOne<{ id: string }>("SELECT id FROM parcels WHERE id = ?", [candidate])) {
+    seq += 1;
+    candidate = `${datePrefix}-${String(seq).padStart(4, '0')}`;
+  }
+  return candidate;
 }
 
 // ────────────────────────────────────────────────────────────
-// Label payload: PF1.<parcelId>.<mac10> or PF1.ROUTE.<code10>
+// Label payload:
+//   PF1.<parcelId>.<orderId>.<MAHARASHTRA|PUNE|DELHI>.<mac10>
+//   (also verifies PF1.<parcelId>.<routeCode>.<mac10>, PF1.<parcelId>.<mac10>,
+//    and PF1.ROUTE.<routeCode>.<mac10>)
 // ────────────────────────────────────────────────────────────
 export function computeMac(data: string): string {
   const secret = getConfig().LABEL_SECRET;
@@ -30,30 +39,40 @@ export function computeMac(data: string): string {
 }
 
 export function generateRouteQrPayload(routeCode: string): string {
-  const code = routeCode.toUpperCase();
-  const prefix = `PF1.ROUTE.${code}`;
+  const canonical = getCanonicalBinByCode(routeCode);
+  if (!canonical || canonical.isDisposal) {
+    throw new Error(`Cannot generate QR route payload for Disposal or unsupported destination: ${routeCode}`);
+  }
+  const prefix = `PF1.ROUTE.${canonical.code}`;
   const mac = computeMac(prefix);
   return `${prefix}.${mac}`;
 }
 
-export function generateLabelPayload(parcelId: string, routeCode?: string): string {
+export function generateLabelPayload(parcelId: string, routeCode?: string, orderId?: string): string {
   if (routeCode) {
-    const code = routeCode.toUpperCase();
-    const prefix = `PF1.${parcelId}.${code}`;
-    const mac = computeMac(prefix);
-    return `${prefix}.${mac}`;
+    const canonical = getCanonicalBinByCode(routeCode);
+    if (!canonical || canonical.isDisposal) {
+      throw new Error(`QR labels cannot be generated for Disposal or unsupported destination: ${routeCode}`);
+    }
+    if (orderId) {
+      const prefix = `PF1.${parcelId}.${orderId}.${canonical.code}`;
+      return `${prefix}.${computeMac(prefix)}`;
+    }
+    const prefix = `PF1.${parcelId}.${canonical.code}`;
+    return `${prefix}.${computeMac(prefix)}`;
   }
   const prefix = `PF1.${parcelId}`;
-  const mac = computeMac(prefix);
-  return `${prefix}.${mac}`;
+  return `${prefix}.${computeMac(prefix)}`;
 }
 
 export interface LabelVerificationResult {
   valid: boolean;
-  type?: 'PARCEL' | 'ROUTE';
+  type?: 'PARCEL' | 'ROUTE' | 'FIXED_DESTINATION';
   parcelId?: string;
+  orderId?: string;
   routeCode?: string;
-  reason?: 'INVALID_FORMAT' | 'BAD_CHECKSUM';
+  destinationCode?: 'PN' | 'MH' | 'DEL';
+  reason?: 'INVALID_FORMAT' | 'BAD_CHECKSUM' | 'DISPOSAL_FORBIDDEN';
   isFallback?: boolean;
 }
 
@@ -62,7 +81,23 @@ export function verifyLabelPayload(payload: string): LabelVerificationResult {
     return { valid: false, reason: 'INVALID_FORMAT', isFallback: true };
   }
 
-  const parts = payload.trim().split('.');
+  const trimmed = payload.trim();
+  const upper = trimmed.toUpperCase();
+  if (upper === 'DISPOSAL') {
+    return { valid: false, routeCode: 'DISPOSAL', reason: 'DISPOSAL_FORBIDDEN', isFallback: true };
+  }
+
+  const fixedSpec = normalizeFixedDestinationPayload(trimmed);
+  if (fixedSpec) {
+    return {
+      valid: true,
+      type: 'FIXED_DESTINATION',
+      routeCode: fixedSpec.payload,
+      destinationCode: fixedSpec.code
+    };
+  }
+
+  const parts = trimmed.split('.');
   if (parts.length < 3 || parts[0] !== 'PF1') {
     return { valid: false, reason: 'INVALID_FORMAT', isFallback: true };
   }
@@ -80,10 +115,36 @@ export function verifyLabelPayload(payload: string): LabelVerificationResult {
     if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
       return { valid: false, routeCode, reason: 'BAD_CHECKSUM', isFallback: true };
     }
-    return { valid: true, type: 'ROUTE', routeCode };
+    const canonical = getCanonicalBinByCode(routeCode);
+    if (!canonical || canonical.isDisposal) {
+      return { valid: false, routeCode, reason: 'DISPOSAL_FORBIDDEN', isFallback: true };
+    }
+    return { valid: true, type: 'ROUTE', routeCode: canonical.code };
   }
 
-  // Case 2: Parcel with Route Code -> PF1.<parcelId>.<routeCode>.<mac10>
+  // Case 2: Canonical Parcel + Order ID + Destination Code -> PF1.<parcelId>.<orderId>.<routeCode>.<mac10>
+  if (parts.length === 5) {
+    const parcelId = parts[1];
+    const orderId = parts[2];
+    const routeCode = parts[3].toUpperCase();
+    const providedMac = parts[4];
+    if (!parcelId || !orderId || !routeCode || !providedMac || providedMac.length !== 10) {
+      return { valid: false, reason: 'INVALID_FORMAT', isFallback: true };
+    }
+    const expectedMac = computeMac(`PF1.${parcelId}.${orderId}.${routeCode}`);
+    const a = Buffer.from(providedMac);
+    const b = Buffer.from(expectedMac);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return { valid: false, parcelId, orderId, routeCode, reason: 'BAD_CHECKSUM', isFallback: true };
+    }
+    const canonical = getCanonicalBinByCode(routeCode);
+    if (!canonical || canonical.isDisposal) {
+      return { valid: false, parcelId, orderId, routeCode, reason: 'DISPOSAL_FORBIDDEN', isFallback: true };
+    }
+    return { valid: true, type: 'PARCEL', parcelId, orderId, routeCode: canonical.code };
+  }
+
+  // Case 3: Legacy Parcel with Route Code -> PF1.<parcelId>.<routeCode>.<mac10>
   if (parts.length === 4) {
     const parcelId = parts[1];
     const routeCode = parts[2].toUpperCase();
@@ -97,10 +158,14 @@ export function verifyLabelPayload(payload: string): LabelVerificationResult {
     if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
       return { valid: false, parcelId, routeCode, reason: 'BAD_CHECKSUM', isFallback: true };
     }
-    return { valid: true, type: 'PARCEL', parcelId, routeCode };
+    const canonical = getCanonicalBinByCode(routeCode);
+    if (!canonical || canonical.isDisposal) {
+      return { valid: false, parcelId, routeCode, reason: 'DISPOSAL_FORBIDDEN', isFallback: true };
+    }
+    return { valid: true, type: 'PARCEL', parcelId, routeCode: canonical.code };
   }
 
-  // Case 3: Standard Parcel -> PF1.<parcelId>.<mac10>
+  // Case 4: Legacy Parcel -> PF1.<parcelId>.<mac10>
   if (parts.length === 3) {
     const parcelId = parts[1];
     const providedMac = parts[2];
@@ -120,94 +185,51 @@ export function verifyLabelPayload(payload: string): LabelVerificationResult {
 }
 
 // ────────────────────────────────────────────────────────────
-// Bin routing: resolve bin from destination route profile or category
+// Bin routing: strictly resolve canonical bin from stored order destination
+// (Maharashtra -> Bin 1, Pune -> Bin 2, Delhi -> Bin 3; NEVER Disposal)
 // ────────────────────────────────────────────────────────────
-
 export function resolveRoutingBin(orderId: string): {
   binId: string;
   binNumber: number;
   binLabel: string;
   categoryName: string;
-  routeCode?: string;
-  routeName?: string;
+  routeCode: 'MAHARASHTRA' | 'PUNE' | 'DELHI';
+  routeName: string;
 } | null {
-  // 1. Item category-based matching (preserves catalog routing & test assertions)
-  const item = queryOne<{ category_id: string; category_name: string }>(
-    `SELECT p.category_id, c.name as category_name
-     FROM order_items oi
-     JOIN products p ON oi.product_id = p.id
-     JOIN categories c ON p.category_id = c.id
-     WHERE oi.order_id = ?
-     ORDER BY oi.unit_price DESC
-     LIMIT 1`,
+  const order = queryOne<{ id: string; destination_city: string; status: string }>(
+    "SELECT id, destination_city, status FROM orders WHERE id = ?",
     [orderId]
   );
-
-  if (item) {
-    let bin = queryOne<{ id: string; bin_number: number; label: string }>(
-      "SELECT id, bin_number, label FROM bins WHERE category_id = ? AND is_active = 1",
-      [item.category_id]
-    );
-    if (!bin) {
-      bin = queryOne<{ id: string; bin_number: number; label: string }>(
-        "SELECT id, bin_number, label FROM bins WHERE is_overflow = 1 AND is_active = 1 ORDER BY bin_number ASC LIMIT 1"
-      );
-    }
-    if (bin) {
-      return {
-        binId: bin.id,
-        binNumber: bin.bin_number,
-        binLabel: bin.label,
-        categoryName: item.category_name
-      };
-    }
+  if (!order || order.status === 'DISPOSED' || order.status === 'CANCELLED') {
+    return null;
   }
 
-  // 2. Destination-based route profile matching (Delhi, Maharashtra, Pune, HUB4, HUB5, HUB6)
-  const order = queryOne<{ destination_city: string }>("SELECT destination_city FROM orders WHERE id = ?", [orderId]);
-  if (order?.destination_city) {
-    const city = order.destination_city.trim().toLowerCase();
-    const route = queryOne<{ id: string; code: string; name: string; target_bin_id: string }>(
-      `SELECT id, code, name, target_bin_id FROM qr_route_profiles 
-       WHERE is_active = 1 AND (LOWER(city) = ? OR LOWER(name) LIKE ? OR LOWER(code) = ?) LIMIT 1`,
-      [city, `%${city}%`, city]
-    );
-
-    if (route) {
-      const bin = queryOne<{ id: string; bin_number: number; label: string }>(
-        "SELECT id, bin_number, label FROM bins WHERE id = ? AND is_active = 1",
-        [route.target_bin_id]
-      );
-      if (bin) {
-        return {
-          binId: bin.id,
-          binNumber: bin.bin_number,
-          binLabel: bin.label,
-          categoryName: route.name,
-          routeCode: route.code,
-          routeName: route.name
-        };
-      }
-    }
+  const canonical = resolveSortableBinForDestination(order.destination_city);
+  if (!canonical || canonical.isDisposal) {
+    return null;
   }
 
-  // 3. Fallback to Disposable Fallback Bin (Bin 7) or Overflow Bin (Bin 4)
-  const fallbackBin = queryOne<{ id: string; bin_number: number; label: string }>(
-    "SELECT id, bin_number, label FROM bins WHERE (is_disposable_fallback = 1 OR is_overflow = 1) AND is_active = 1 ORDER BY is_disposable_fallback DESC LIMIT 1"
+  const bin = queryOne<{ id: string; bin_number: number; label: string }>(
+    "SELECT id, bin_number, label FROM bins WHERE id = ? AND is_active = 1 AND is_disposable_fallback = 0",
+    [canonical.binId]
   );
 
-  if (!fallbackBin) return null;
+  const binId = bin?.id || canonical.binId;
+  const binNumber = bin?.bin_number || canonical.binNumber;
+  const binLabel = canonical.displayName;
 
   return {
-    binId: fallbackBin.id,
-    binNumber: fallbackBin.bin_number,
-    binLabel: fallbackBin.label,
-    categoryName: 'Fallback Reject'
+    binId,
+    binNumber,
+    binLabel,
+    categoryName: canonical.displayName,
+    routeCode: canonical.code as 'MAHARASHTRA' | 'PUNE' | 'DELHI',
+    routeName: canonical.displayName
   };
 }
 
 // ────────────────────────────────────────────────────────────
-// Label creation (idempotent)
+// Label creation (idempotent, packed orders with valid destination only)
 // ────────────────────────────────────────────────────────────
 export interface LabelResult {
   parcel: {
@@ -224,48 +246,95 @@ export interface LabelResult {
 }
 
 export function createOrGetLabel(orderId: string): LabelResult {
-  // Check if parcel already exists for this order
+  const order = queryOne<{ id: string; status: string; destination_city: string }>(
+    "SELECT id, status, destination_city FROM orders WHERE id = ?",
+    [orderId]
+  );
+  if (!order) throw new Error(`Order ${orderId} not found`);
+  if (order.status === 'DISPOSED' || order.status === 'CANCELLED') {
+    throw new Error(`Order ${orderId} is ${order.status} and cannot receive a shipping QR label`);
+  }
+  if (!['PICKED', 'PACKING', 'PACKED', 'ON_CONVEYOR', 'CONVEYOR_QUEUED', 'ROUTE_IDENTIFIED', 'SCANNED', 'DETECTED', 'AT_PICK_POINT', 'SORTING', 'SORTED', 'DISPATCHED', 'DELIVERED'].includes(order.status)) {
+    throw new Error(`Order ${orderId} is ${order.status} — must be PICKED, PACKING, or PACKED before generating a label`);
+  }
+
+  const routing = resolveRoutingBin(orderId);
+  if (!routing) {
+    throw new Error(`Order ${orderId} destination "${order.destination_city}" is not valid for QR label generation (Maharashtra, Pune, Delhi only)`);
+  }
+
+  // Return existing label if already generated for this order
   const existing = queryOne<{
     id: string; order_id: string; label_payload: string; status: string;
     label_print_count: number; assigned_bin_id: string | null;
   }>("SELECT * FROM parcels WHERE order_id = ?", [orderId]);
 
   if (existing) {
-    const bin = existing.assigned_bin_id
-      ? queryOne<{ bin_number: number; label: string; category_name: string }>(
-          `SELECT b.bin_number, b.label, COALESCE(c.name, 'Overflow') as category_name
-           FROM bins b LEFT JOIN categories c ON b.category_id = c.id
-           WHERE b.id = ?`,
-          [existing.assigned_bin_id]
-        )
-      : null;
+    const verifiedExisting = verifyLabelPayload(existing.label_payload);
+    if (verifiedExisting.valid && verifiedExisting.orderId === orderId && verifiedExisting.routeCode === routing.routeCode) {
+      return {
+        parcel: existing,
+        labelPayload: existing.label_payload,
+        bin: { number: routing.binNumber, label: routing.binLabel, category: routing.categoryName },
+        isNew: false
+      };
+    }
 
+    // Upgrade legacy 3/4-part label to canonical 5-part order-verified payload
+    const upgradedPayload = generateLabelPayload(existing.id, routing.routeCode, orderId);
+    const now = new Date().toISOString().replace('T', ' ').substring(0, 19);
+    run(
+      "UPDATE parcels SET label_payload = ?, assigned_bin_id = ?, updated_at = ? WHERE id = ?",
+      [upgradedPayload, routing.binId, now, existing.id]
+    );
+    run("UPDATE orders SET assigned_bin_id = ?, assigned_bin = ? WHERE id = ?", [
+      routing.binId,
+      routing.binLabel,
+      orderId
+    ]);
     return {
-      parcel: existing,
-      labelPayload: existing.label_payload,
-      bin: bin ? { number: bin.bin_number, label: bin.label, category: bin.category_name } : null,
+      parcel: { ...existing, label_payload: upgradedPayload, assigned_bin_id: routing.binId },
+      labelPayload: upgradedPayload,
+      bin: { number: routing.binNumber, label: routing.binLabel, category: routing.categoryName },
       isNew: false
     };
   }
 
   // Create new parcel
   return transaction(() => {
-    const parcelId = generateParcelId();
+    const order = queryOne<{ id: string; status: string; destination_city: string }>(
+      "SELECT id, status, destination_city FROM orders WHERE id = ?",
+      [orderId]
+    );
+    if (!order) throw new Error(`Order ${orderId} not found`);
+    if (order.status === 'DISPOSED' || order.status === 'CANCELLED') {
+      throw new Error(`Order ${orderId} is ${order.status} and cannot receive a shipping QR label`);
+    }
+    if (!['PICKED', 'PACKING', 'PACKED', 'ON_CONVEYOR', 'CONVEYOR_QUEUED', 'ROUTE_IDENTIFIED', 'SCANNED', 'DETECTED', 'AT_PICK_POINT', 'SORTING', 'SORTED', 'DISPATCHED', 'DELIVERED'].includes(order.status)) {
+      throw new Error(`Order ${orderId} is ${order.status} and must be PICKED, PACKING, or PACKED before generating a label`);
+    }
+
     const routing = resolveRoutingBin(orderId);
-    const labelPayload = generateLabelPayload(parcelId, routing?.routeCode);
+    if (!routing || routing.binNumber === 4 || (routing.routeCode as string) === 'DISPOSAL') {
+      throw new Error(`QR labels cannot be generated for Disposal or unsupported destination (${order.destination_city})`);
+    }
+
+    const parcelId = generateParcelId();
+    const labelPayload = generateLabelPayload(parcelId, routing.routeCode, orderId);
     const now = new Date().toISOString().replace('T', ' ').substring(0, 19);
 
     run(
       `INSERT INTO parcels (id, order_id, label_version, label_payload, label_print_count,
        status, assigned_bin_id, created_at, updated_at)
        VALUES (?, ?, 1, ?, 0, 'LABELED', ?, ?, ?)`,
-      [parcelId, orderId, labelPayload, routing?.binId || null, now, now]
+      [parcelId, orderId, labelPayload, routing.binId, now, now]
     );
 
-    // Update order with bin assignment
-    if (routing) {
-      run("UPDATE orders SET assigned_bin_id = ? WHERE id = ?", [routing.binId, orderId]);
-    }
+    run("UPDATE orders SET assigned_bin_id = ?, assigned_bin = ? WHERE id = ?", [
+      routing.binId,
+      routing.binLabel,
+      orderId
+    ]);
 
     const parcel = {
       id: parcelId,
@@ -273,13 +342,13 @@ export function createOrGetLabel(orderId: string): LabelResult {
       label_payload: labelPayload,
       status: 'LABELED',
       label_print_count: 0,
-      assigned_bin_id: routing?.binId || null
+      assigned_bin_id: routing.binId
     };
 
     return {
       parcel,
       labelPayload,
-      bin: routing ? { number: routing.binNumber, label: routing.binLabel, category: routing.categoryName } : null,
+      bin: { number: routing.binNumber, label: routing.binLabel, category: routing.categoryName },
       isNew: true
     };
   });
@@ -294,15 +363,15 @@ export function recordLabelPrinted(parcelId: string, reason?: string): void {
 
   if (!parcel) throw new Error(`Parcel ${parcelId} not found`);
 
-  const updates: string[] = [
-    "label_print_count = label_print_count + 1",
-    `last_printed_at = '${now}'`,
-    `updated_at = '${now}'`
-  ];
-
   if (!parcel.first_printed_at) {
-    updates.push(`first_printed_at = '${now}'`);
+    run(
+      `UPDATE parcels SET label_print_count = label_print_count + 1, first_printed_at = ?, last_printed_at = ?, updated_at = ? WHERE id = ?`,
+      [now, now, now, parcelId]
+    );
+  } else {
+    run(
+      `UPDATE parcels SET label_print_count = label_print_count + 1, last_printed_at = ?, updated_at = ? WHERE id = ?`,
+      [now, now, parcelId]
+    );
   }
-
-  run(`UPDATE parcels SET ${updates.join(', ')} WHERE id = ?`, [parcelId]);
 }

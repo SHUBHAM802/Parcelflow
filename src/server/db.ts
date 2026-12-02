@@ -4,6 +4,7 @@ import path from 'path';
 
 import { seedDatabase } from './seed';
 import { hashPassword } from './auth';
+import { VERIFIED_PROJECT_HARDWARE_BOM } from './hardwareBom';
 
 let dbInstance: Database | null = null;
 let DB_FILE = path.join(process.cwd(), process.env.DATABASE_PATH || 'parcelflow.sqlite');
@@ -121,6 +122,21 @@ function applyPragmasAndIndexes(db: Database) {
 // ────────────────────────────────────────────────────────────
 function ensureMigrationsTable(db: Database) {
   db.run(`
+    CREATE TABLE IF NOT EXISTS destination_verifications (
+      order_id TEXT PRIMARY KEY,
+      expected_destination TEXT NOT NULL,
+      expected_code TEXT NOT NULL,
+      scanned_payload TEXT,
+      scanned_destination TEXT,
+      scanned_code TEXT,
+      status TEXT NOT NULL DEFAULT 'NOT_SCANNED',
+      scan_source TEXT,
+      message TEXT,
+      verified_at TEXT,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_dest_verifications_status ON destination_verifications(status);
+
     CREATE TABLE IF NOT EXISTS schema_migrations (
       id TEXT PRIMARY KEY,
       applied_at TEXT DEFAULT (datetime('now'))
@@ -389,6 +405,219 @@ function runMigrations(db: Database) {
 
     recordMigration(db, '009_seven_joint_and_route_profiles');
   }
+
+  // ── 010: Canonical 4-bin layout (Maharashtra, Pune, Delhi, Disposal), audits, alerts, disposal_events ──
+  if (!hasMigration(db, '010_canonical_four_bins_audits_alerts')) {
+    db.run(`
+      CREATE TABLE IF NOT EXISTS disposal_events (
+        id TEXT PRIMARY KEY,
+        order_id TEXT REFERENCES orders(id),
+        parcel_id TEXT REFERENCES parcels(id),
+        bin_id TEXT NOT NULL DEFAULT 'bin-4',
+        source TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        raw_payload TEXT,
+        operator_id TEXT REFERENCES users(id),
+        device_id TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE INDEX IF NOT EXISTS idx_disposal_events_order_id ON disposal_events(order_id);
+      CREATE INDEX IF NOT EXISTS idx_disposal_events_created_at ON disposal_events(created_at);
+
+      CREATE TABLE IF NOT EXISTS audit_logs (
+        id TEXT PRIMARY KEY,
+        timestamp TEXT NOT NULL DEFAULT (datetime('now')),
+        event_type TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        actor_role TEXT,
+        source TEXT NOT NULL,
+        order_id TEXT,
+        bin_code TEXT,
+        product_id TEXT,
+        details TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp ON audit_logs(timestamp);
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_event_type ON audit_logs(event_type);
+    `);
+
+    // Add missing columns safely to orders and alerts
+    const orderColsStmt = db.prepare("PRAGMA table_info('orders')");
+    const orderColNames = new Set<string>();
+    while (orderColsStmt.step()) { const r = orderColsStmt.getAsObject(); orderColNames.add(r.name as string); }
+    orderColsStmt.free();
+    if (!orderColNames.has('idempotency_key')) {
+      db.run('ALTER TABLE orders ADD COLUMN idempotency_key TEXT');
+    }
+    db.run('CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_idempotency_key ON orders(idempotency_key) WHERE idempotency_key IS NOT NULL');
+
+    const alertColsStmt = db.prepare("PRAGMA table_info('alerts')");
+    const alertColNames = new Set<string>();
+    while (alertColsStmt.step()) { const r = alertColsStmt.getAsObject(); alertColNames.add(r.name as string); }
+    alertColsStmt.free();
+    if (!alertColNames.has('is_read')) db.run('ALTER TABLE alerts ADD COLUMN is_read INTEGER NOT NULL DEFAULT 0');
+    if (!alertColNames.has('read_at')) db.run('ALTER TABLE alerts ADD COLUMN read_at TEXT');
+    if (!alertColNames.has('resolved_at')) db.run('ALTER TABLE alerts ADD COLUMN resolved_at TEXT');
+    if (!alertColNames.has('resolved_by')) db.run('ALTER TABLE alerts ADD COLUMN resolved_by TEXT');
+    if (!alertColNames.has('order_id')) db.run('ALTER TABLE alerts ADD COLUMN order_id TEXT');
+    if (!alertColNames.has('product_id')) db.run('ALTER TABLE alerts ADD COLUMN product_id TEXT');
+    if (!alertColNames.has('dedupe_key')) db.run('ALTER TABLE alerts ADD COLUMN dedupe_key TEXT');
+    if (!alertColNames.has('metadata_json')) db.run('ALTER TABLE alerts ADD COLUMN metadata_json TEXT');
+    db.run('CREATE INDEX IF NOT EXISTS idx_alerts_dedupe_key ON alerts(dedupe_key)');
+
+    // Mark already-resolved alerts as read and remove legacy fake startup seed alerts
+    db.run('UPDATE alerts SET is_read = 1 WHERE resolved = 1');
+    db.run("DELETE FROM alerts WHERE id IN ('alt-1', 'alt-2', 'alt-3', 'alt-4')");
+
+    // Canonical 4 bins: Bin 1 Maharashtra, Bin 2 Pune, Bin 3 Delhi, Bin 4 Disposal
+    db.run(`
+      INSERT OR IGNORE INTO bins (id, bin_number, label, is_overflow, is_disposable_fallback, servo_preset_json, is_active, parcel_count, updated_at)
+      VALUES
+        ('bin-1', 1, 'Maharashtra', 0, 0, '{"base":35,"shoulder":80,"elbow":110,"wrist_pitch":85,"wrist_roll":90,"gripper":110,"aux":90}', 1, 0, datetime('now')),
+        ('bin-2', 2, 'Pune', 0, 0, '{"base":65,"shoulder":85,"elbow":110,"wrist_pitch":85,"wrist_roll":90,"gripper":110,"aux":90}', 1, 0, datetime('now')),
+        ('bin-3', 3, 'Delhi', 0, 0, '{"base":95,"shoulder":90,"elbow":110,"wrist_pitch":85,"wrist_roll":90,"gripper":110,"aux":90}', 1, 0, datetime('now')),
+        ('bin-4', 4, 'Disposal', 0, 1, '{"base":155,"shoulder":70,"elbow":120,"wrist_pitch":70,"wrist_roll":90,"gripper":120,"aux":90}', 1, 0, datetime('now'));
+    `);
+
+    db.run(`UPDATE bins SET label = 'Maharashtra', category_id = NULL, is_overflow = 0, is_disposable_fallback = 0, is_active = 1, updated_at = datetime('now') WHERE id = 'bin-1'`);
+    db.run(`UPDATE bins SET label = 'Pune', category_id = NULL, is_overflow = 0, is_disposable_fallback = 0, is_active = 1, updated_at = datetime('now') WHERE id = 'bin-2'`);
+    db.run(`UPDATE bins SET label = 'Delhi', category_id = NULL, is_overflow = 0, is_disposable_fallback = 0, is_active = 1, updated_at = datetime('now') WHERE id = 'bin-3'`);
+    db.run(`UPDATE bins SET label = 'Disposal', category_id = NULL, is_overflow = 0, is_disposable_fallback = 1, is_active = 1, updated_at = datetime('now') WHERE id = 'bin-4'`);
+    db.run(`UPDATE bins SET is_active = 0, parcel_count = 0, updated_at = datetime('now') WHERE bin_number > 4 OR id IN ('bin-5', 'bin-6', 'bin-7')`);
+
+    // Align canonical QR route profiles (Maharashtra, Pune, Delhi ONLY; disable extra/fallback QR profiles)
+    db.run(`UPDATE qr_route_profiles SET is_active = 0 WHERE id NOT IN ('prof-maharashtra', 'prof-pune', 'prof-delhi')`);
+    db.run(`
+      INSERT OR REPLACE INTO qr_route_profiles (id, code, name, city, target_bin_id, is_disposable_fallback, is_active, qr_code_payload, notes, created_at, updated_at)
+      VALUES
+        ('prof-maharashtra', 'MAHARASHTRA', 'Maharashtra', 'Maharashtra', 'bin-1', 0, 1, 'PF1.ROUTE.MAHARASHTRA.mh01bin1', 'Canonical Bin 1 — Maharashtra', datetime('now'), datetime('now')),
+        ('prof-pune', 'PUNE', 'Pune', 'Pune', 'bin-2', 0, 1, 'PF1.ROUTE.PUNE.pn02bin2', 'Canonical Bin 2 — Pune', datetime('now'), datetime('now')),
+        ('prof-delhi', 'DELHI', 'Delhi', 'Delhi', 'bin-3', 0, 1, 'PF1.ROUTE.DELHI.del03bin3', 'Canonical Bin 3 — Delhi', datetime('now'), datetime('now'));
+    `);
+
+    // Align canonical customer destinations (Maharashtra, Pune, Delhi only)
+    db.run(`DELETE FROM destinations WHERE city NOT IN ('Maharashtra', 'Pune', 'Delhi')`);
+    db.run(`
+      INSERT OR REPLACE INTO destinations (id, city, bin_label)
+      VALUES
+        ('dest-1', 'Maharashtra', 'BIN 1'),
+        ('dest-2', 'Pune', 'BIN 2'),
+        ('dest-3', 'Delhi', 'BIN 3');
+    `);
+
+    // Canonicalize address cities (legacy Mumbai -> Maharashtra) and order/log bin assignments
+    db.run(`UPDATE addresses SET city = 'Maharashtra', state = 'Maharashtra' WHERE upper(city) IN ('MUMBAI', 'MAHARASHTRA')`);
+    db.run(`UPDATE orders SET assigned_bin_id = 'bin-1', assigned_bin = 'Maharashtra' WHERE upper(destination_city) IN ('MAHARASHTRA', 'MUMBAI') AND (assigned_bin_id IS NOT NULL OR assigned_bin IS NOT NULL)`);
+    db.run(`UPDATE orders SET assigned_bin_id = 'bin-2', assigned_bin = 'Pune' WHERE upper(destination_city) = 'PUNE' AND (assigned_bin_id IS NOT NULL OR assigned_bin IS NOT NULL)`);
+    db.run(`UPDATE orders SET assigned_bin_id = 'bin-3', assigned_bin = 'Delhi' WHERE upper(destination_city) = 'DELHI' AND (assigned_bin_id IS NOT NULL OR assigned_bin IS NOT NULL)`);
+    db.run(`UPDATE orders SET assigned_bin_id = 'bin-4', assigned_bin = 'Disposal' WHERE assigned_bin_id = 'bin-7' OR status = 'DISPOSED'`);
+
+    db.run(`UPDATE sorting_logs SET assigned_bin_id = 'bin-1', assigned_bin = 'Maharashtra' WHERE upper(destination_city) IN ('MAHARASHTRA', 'MUMBAI')`);
+    db.run(`UPDATE sorting_logs SET assigned_bin_id = 'bin-2', assigned_bin = 'Pune' WHERE upper(destination_city) = 'PUNE'`);
+    db.run(`UPDATE sorting_logs SET assigned_bin_id = 'bin-3', assigned_bin = 'Delhi' WHERE upper(destination_city) = 'DELHI'`);
+    db.run(`UPDATE sorting_logs SET assigned_bin_id = 'bin-4', assigned_bin = 'Disposal' WHERE assigned_bin_id = 'bin-7' OR upper(destination_city) IN ('DISPOSAL', 'UNKNOWN', 'UNKNOWN CITY')`);
+
+    db.run(`UPDATE parcels SET assigned_bin_id = (SELECT assigned_bin_id FROM orders WHERE orders.id = parcels.order_id) WHERE EXISTS (SELECT 1 FROM orders WHERE orders.id = parcels.order_id AND orders.assigned_bin_id IS NOT NULL)`);
+
+    // Recompute accurate parcel_count per canonical bin from real recorded events
+    db.run(`UPDATE bins SET parcel_count = (SELECT COUNT(*) FROM sorting_logs WHERE sorting_logs.assigned_bin_id = bins.id AND sorting_logs.sort_result IN ('SUCCESS', 'MANUAL_OVERRIDE')) WHERE id IN ('bin-1', 'bin-2', 'bin-3')`);
+    db.run(`UPDATE bins SET parcel_count = (SELECT COUNT(*) FROM sorting_logs WHERE sorting_logs.assigned_bin_id = 'bin-4') + (SELECT COUNT(*) FROM disposal_events WHERE bin_id = 'bin-4') WHERE id = 'bin-4'`);
+
+    recordMigration(db, '010_canonical_four_bins_audits_alerts');
+  }
+
+  // ── 011: Verified Electronics & Project Hardware Inventory Table ──
+  if (!hasMigration(db, '011_hardware_inventory_bom')) {
+    db.run(`
+      CREATE TABLE IF NOT EXISTS hardware_inventory (
+        id                TEXT PRIMARY KEY,
+        name              TEXT NOT NULL,
+        category          TEXT NOT NULL,
+        part_number       TEXT NOT NULL,
+        verified_quantity INTEGER,
+        spare_quantity    INTEGER,
+        usage_status      TEXT NOT NULL DEFAULT 'IN_USE',
+        location          TEXT NOT NULL DEFAULT 'Control Panel',
+        pin_mapping       TEXT NOT NULL DEFAULT '',
+        notes             TEXT NOT NULL DEFAULT '',
+        updated_at        TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+    `);
+
+    for (const item of VERIFIED_PROJECT_HARDWARE_BOM) {
+      db.run(
+        `INSERT OR IGNORE INTO hardware_inventory
+          (id, name, category, part_number, verified_quantity, spare_quantity, usage_status, location, pin_mapping, notes, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`,
+        [
+          item.id,
+          item.name,
+          item.category,
+          item.part_number,
+          item.verified_quantity,
+          item.spare_quantity,
+          item.usage_status,
+          item.location,
+          item.pin_mapping,
+          item.notes
+        ]
+      );
+    }
+
+    recordMigration(db, '011_hardware_inventory_bom');
+  }
+
+  // ── 012: Product SKU column + 12V 1A SMPS reference SKU ──
+  if (!hasMigration(db, '012_product_sku_and_smps')) {
+    const prodColsStmt = db.prepare("PRAGMA table_info('products')");
+    const prodColNames = new Set<string>();
+    while (prodColsStmt.step()) {
+      const r = prodColsStmt.getAsObject();
+      prodColNames.add(r.name as string);
+    }
+    prodColsStmt.free();
+    if (!prodColNames.has('sku')) {
+      db.run('ALTER TABLE products ADD COLUMN sku TEXT;');
+    }
+    db.run('CREATE INDEX IF NOT EXISTS idx_products_sku ON products(sku);');
+
+    // Ensure 12V 1A SMPS (SMPS-12V-1A) is available if electronics category exists
+    const catCheck = db.exec("SELECT id FROM categories WHERE id = 'cat-electronics'");
+    if (catCheck.length > 0 && catCheck[0].values.length > 0) {
+      db.run(
+        `INSERT OR IGNORE INTO products (id, sku, name, category_id, description, price, discount_percent, rating, rating_count, image_url, warehouse_rack_location, weight_grams)
+         VALUES ('prod-smps-12v-1a', 'SMPS-12V-1A', '12V 1A SMPS', 'cat-electronics', 'Regulated 12V 1A switched-mode power supply module for industrial automation and conveyor electronics.', 349, 0, 4.7, 46, 'https://images.unsplash.com/photo-1518770660439-4636190af475?w=500&q=80', 'Rack A-08', 180)`
+      );
+      db.run(
+        `INSERT OR IGNORE INTO inventory (product_id, stock_quantity, low_stock_threshold)
+         VALUES ('prod-smps-12v-1a', 50, 10)`
+      );
+    }
+
+    // Backfill SKUs for any existing products missing one
+    db.run(`UPDATE products SET sku = 'PF-SKU-' || UPPER(REPLACE(id, 'prod-', '')) WHERE sku IS NULL OR TRIM(sku) = ''`);
+    recordMigration(db, '012_product_sku_and_smps');
+  }
+
+  // ── 013: Per-order Fixed Destination QR Verification State ──
+  if (!hasMigration(db, '013_fixed_destination_verification')) {
+    db.run(`
+      CREATE TABLE IF NOT EXISTS destination_verifications (
+        order_id TEXT PRIMARY KEY,
+        expected_destination TEXT NOT NULL,
+        expected_code TEXT NOT NULL,
+        scanned_payload TEXT,
+        scanned_destination TEXT,
+        scanned_code TEXT,
+        status TEXT NOT NULL DEFAULT 'NOT_SCANNED',
+        scan_source TEXT,
+        message TEXT,
+        verified_at TEXT,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE INDEX IF NOT EXISTS idx_dest_verifications_status ON destination_verifications(status);
+    `);
+    recordMigration(db, '013_fixed_destination_verification');
+  }
 }
 
 function migrateUserPasswords(db: Database) {
@@ -555,6 +784,7 @@ async function initSchemaAndSeed(db: Database) {
 
     CREATE TABLE IF NOT EXISTS products (
       id TEXT PRIMARY KEY,
+      sku TEXT,
       name TEXT NOT NULL,
       category_id TEXT REFERENCES categories(id),
       description TEXT,
@@ -620,6 +850,7 @@ async function initSchemaAndSeed(db: Database) {
       assigned_bin TEXT,
       assigned_bin_id TEXT REFERENCES bins(id),
       is_demo INTEGER DEFAULT 0,
+      idempotency_key TEXT,
       created_at TEXT DEFAULT (datetime('now')),
       updated_at TEXT DEFAULT (datetime('now'))
     );
@@ -706,6 +937,14 @@ async function initSchemaAndSeed(db: Database) {
       severity TEXT CHECK(severity IN ('info','warning','critical')),
       message TEXT,
       resolved INTEGER DEFAULT 0,
+      is_read INTEGER NOT NULL DEFAULT 0,
+      read_at TEXT,
+      resolved_at TEXT,
+      resolved_by TEXT,
+      order_id TEXT,
+      product_id TEXT,
+      dedupe_key TEXT,
+      metadata_json TEXT,
       created_at TEXT DEFAULT (datetime('now'))
     );
 
@@ -838,6 +1077,65 @@ async function initSchemaAndSeed(db: Database) {
       value TEXT NOT NULL,
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+
+    CREATE TABLE IF NOT EXISTS disposal_events (
+      id TEXT PRIMARY KEY,
+      order_id TEXT REFERENCES orders(id),
+      parcel_id TEXT REFERENCES parcels(id),
+      bin_id TEXT NOT NULL DEFAULT 'bin-4',
+      source TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      raw_payload TEXT,
+      operator_id TEXT REFERENCES users(id),
+      device_id TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_disposal_events_order_id ON disposal_events(order_id);
+    CREATE INDEX IF NOT EXISTS idx_disposal_events_created_at ON disposal_events(created_at);
+
+    CREATE TABLE IF NOT EXISTS audit_logs (
+      id TEXT PRIMARY KEY,
+      timestamp TEXT NOT NULL DEFAULT (datetime('now')),
+      event_type TEXT NOT NULL,
+      actor TEXT NOT NULL,
+      actor_role TEXT,
+      source TEXT NOT NULL,
+      order_id TEXT,
+      bin_code TEXT,
+      product_id TEXT,
+      details TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp ON audit_logs(timestamp);
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_event_type ON audit_logs(event_type);
+
+    CREATE TABLE IF NOT EXISTS hardware_inventory (
+      id                TEXT PRIMARY KEY,
+      name              TEXT NOT NULL,
+      category          TEXT NOT NULL,
+      part_number       TEXT NOT NULL,
+      verified_quantity INTEGER,
+      spare_quantity    INTEGER,
+      usage_status      TEXT NOT NULL DEFAULT 'IN_USE',
+      location          TEXT NOT NULL DEFAULT 'Control Panel',
+      pin_mapping       TEXT NOT NULL DEFAULT '',
+      notes             TEXT NOT NULL DEFAULT '',
+      updated_at        TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS destination_verifications (
+      order_id TEXT PRIMARY KEY,
+      expected_destination TEXT NOT NULL,
+      expected_code TEXT NOT NULL,
+      scanned_payload TEXT,
+      scanned_destination TEXT,
+      scanned_code TEXT,
+      status TEXT NOT NULL DEFAULT 'NOT_SCANNED',
+      scan_source TEXT,
+      message TEXT,
+      verified_at TEXT,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_dest_verifications_status ON destination_verifications(status);
 
     CREATE TABLE IF NOT EXISTS schema_migrations (
       id TEXT PRIMARY KEY,
