@@ -23,7 +23,7 @@ export const AdminHeader: React.FC<AdminHeaderProps> = ({ onRefresh }) => {
                 Admin Console
               </span>
             </div>
-            <p className="text-[11px] text-zinc-400">Enterprise Logistics, Automated Billing &amp; Warehouse Robotics Analytics</p>
+            <p className="text-[11px] text-zinc-400">Enterprise Logistics Management System</p>
           </div>
         </div>
 

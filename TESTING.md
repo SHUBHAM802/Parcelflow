@@ -78,7 +78,10 @@
 | Cancel order (pre-dispatch) | Order status changed to CANCELLED |
 | Cancel order (post-dispatch, non-admin) | HTTP 400: "Order has already been packed/dispatched" |
 | Conveyor infeed | Order status → ON_CONVEYOR |
-| Hardware simulation cycle | DETECTED → SORTING → SORTED → DISPATCHED |
+| 2-IR-sensor sorting cycle | ON_CONVEYOR → IR1_DETECTED (IR1 GPIO 27) → SCANNED (Camera QR) → DETECTED (IR2 GPIO 26) → SORTING → SORTED |
+| Pipeline progress checklist | `GET /api/operator/pipeline/progress` returns 8 verified 2-sensor workflow steps (no IR3) |
+| Canonical 4-bin routing | Checkout/labels only allow Maharashtra (Bin 1), Pune (Bin 2), Delhi (Bin 3); Bin 4 is Disposal |
+| Disposal workflow (Bin 4) | Physical box without valid QR or Packing disposal routes to Bin 4 (`DISPOSED`) without generating QR labels |
 | Emergency stop | Conveyor status → EMERGENCY_STOPPED, alert created |
 | Product search | Filtered results returned |
 | Product filter by category | Category-filtered results |

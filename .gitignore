@@ -13,12 +13,16 @@ coverage/
 *.db
 *.sqlite
 *.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
 parcelflow.sqlite
 *.bak
 *.tmp
 
 # Environment configuration
 .env
+.env.*
 .env.local
 .env.*.local
 !.env.example
@@ -55,3 +59,8 @@ backups/
 # Firebase service accounts (NEVER commit)
 *-firebase-adminsdk-*.json
 service-account*.json
+
+# ESP32 Firmware local config with Wi-Fi / device credentials
+firmware/config.h
+firmware/**/config.h
+!firmware/config.example.h

@@ -78,12 +78,14 @@ export const CustomerCheckout: React.FC<CustomerCheckoutProps> = ({
         method: 'POST',
         body: JSON.stringify({
           label: newLabel,
+          full_name: newFullName,
           fullName: newFullName,
           phone: newPhone,
           line1: newLine1,
           city: newCity,
           state: newState,
           pincode: newPincode,
+          is_default: addresses.length === 0 ? 1 : 0,
           isDefault: addresses.length === 0 ? 1 : 0
         })
       });
@@ -477,7 +479,7 @@ export const CustomerCheckout: React.FC<CustomerCheckoutProps> = ({
 
             <div className="pt-2">
               <p className="text-[11px] text-zinc-400 leading-normal">
-                By placing this order, you agree to automated parcel conveyor handling, robotic sorting allocation, and GST compliant invoicing.
+                By placing this order, you agree to automated parcel conveyor handling, automated sorting allocation, and GST compliant invoicing.
               </p>
             </div>
           </div>
@@ -558,15 +560,16 @@ export const CustomerCheckout: React.FC<CustomerCheckoutProps> = ({
               <label className="text-zinc-600 font-medium">City *</label>
               <select
                 value={newCity}
-                onChange={e => setNewCity(e.target.value)}
+                onChange={e => {
+                  const val = e.target.value;
+                  setNewCity(val);
+                  setNewState(val === 'Delhi' ? 'Delhi' : 'Maharashtra');
+                }}
                 className="w-full h-9 px-3 bg-white border border-zinc-300 rounded-lg text-zinc-800 font-medium"
               >
-                <option value="Pune">Pune (Box A)</option>
-                <option value="Delhi">Delhi (Box B)</option>
-                <option value="Mumbai">Mumbai (Box C)</option>
-                <option value="Bengaluru">Bengaluru (Box D)</option>
-                <option value="Hyderabad">Hyderabad (Box E)</option>
-                <option value="Chennai">Chennai (Box E)</option>
+                <option value="Maharashtra">Maharashtra (Bin 1)</option>
+                <option value="Pune">Pune (Bin 2)</option>
+                <option value="Delhi">Delhi (Bin 3)</option>
               </select>
             </div>
             <div className="space-y-1">

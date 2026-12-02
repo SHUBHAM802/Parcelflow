@@ -89,6 +89,7 @@ const int POSE_LIFT[NUM_JOINTS]     = {90,  75, 110,  85, 90, 115, 90}; // Lifte
 // Runtime State
 enum ArmState { ARM_READY, ARM_BUSY, ARM_FAULT };
 ArmState currentArmState = ARM_READY;
+bool pca9685Detected = false;
 String currentAction = "IDLE";
 String activeCommandId = "";
 
@@ -201,6 +202,7 @@ void sendHeartbeat() {
 
   JsonObject stateObj = doc.createNestedObject("state");
   stateObj["arm"] = (currentArmState == ARM_READY) ? "READY" : ((currentArmState == ARM_BUSY) ? "BUSY" : "FAULT");
+  stateObj["pca9685Online"] = pca9685Detected;
   stateObj["action"] = currentAction;
   stateObj["activeCommandId"] = activeCommandId;
 
@@ -389,6 +391,15 @@ void setup() {
   // Initialize I2C Bus for PCA9685
   Wire.begin(21, 22); // SDA=21, SCL=22
   Wire.setClock(400000); // 400kHz Fast Mode
+
+  // Probe PCA9685 on I2C bus
+  Wire.beginTransmission(PCA9685_ADDR);
+  pca9685Detected = (Wire.endTransmission() == 0);
+  if (!pca9685Detected) {
+    Serial.println("[ParcelFlow Arm] WARNING: PCA9685 not detected at 0x40 over I2C!");
+  } else {
+    Serial.println("[ParcelFlow Arm] PCA9685 detected at 0x40.");
+  }
 
   // Initialize PCA9685 PWM Controller
   pcaWrite8(PCA9685_MODE1, 0x01); // Reset

@@ -243,11 +243,11 @@ export function simulateFault(target: 'wifi' | 'sensor' | 'robot' | 'clear') {
     machineState.robot = 'FAULT';
     const alertId = `alt-rb-${Date.now()}`;
     run(
-      `INSERT INTO alerts (id, type, severity, message, resolved, created_at)
-       VALUES (?, 'SORT_FAILED', 'critical', 'Robotic Arm Servo 3 Torque Limit Exceeded. Actuator paused.', 0, ?)`,
+      `INSERT INTO alerts (id, type, severity, message, resolved, is_read, created_at)
+       VALUES (?, 'SORT_FAILED', 'critical', 'Sorter Actuator Servo 3 Torque Limit Exceeded. Actuator paused.', 0, 0, ?)`,
       [alertId, now]
     );
-    ioInstance?.emit('alert:created', { id: alertId, type: 'SORT_FAILED', severity: 'critical', message: 'Robotic Arm Servo 3 Torque Limit Exceeded. Actuator paused.', created_at: now });
+    ioInstance?.emit('alert:created', { id: alertId, type: 'SORT_FAILED', severity: 'critical', message: 'Sorter Actuator Servo 3 Torque Limit Exceeded. Actuator paused.', created_at: now });
   }
 
   ioInstance?.emit('machine:status', machineState);

@@ -25,13 +25,13 @@ export const Button: React.FC<ButtonProps> = ({
   };
 
   const variantStyles = {
-    primary: 'bg-zinc-900 text-zinc-50 hover:bg-zinc-800 shadow-xs active:scale-[0.99]',
-    secondary: 'bg-white border border-zinc-200 text-zinc-800 hover:bg-zinc-50 shadow-xs',
-    ghost: 'text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100',
-    danger: 'bg-red-600 text-white hover:bg-red-700 shadow-xs active:scale-[0.99]',
-    orange: 'bg-orange-600 text-white hover:bg-orange-700 shadow-xs active:scale-[0.99]',
-    teal: 'bg-teal-600 text-white hover:bg-teal-700 shadow-xs active:scale-[0.99]',
-    indigo: 'bg-indigo-600 text-white hover:bg-indigo-700 shadow-xs active:scale-[0.99]'
+    primary: 'bg-zinc-900 text-zinc-50 hover:bg-zinc-800 active:scale-[0.99]',
+    secondary: 'bg-white border border-stone-300 text-zinc-800 hover:bg-stone-50',
+    ghost: 'text-zinc-600 hover:text-zinc-900 hover:bg-stone-100',
+    danger: 'bg-red-700 text-white hover:bg-red-800 active:scale-[0.99]',
+    orange: 'bg-amber-700 text-white hover:bg-amber-800 active:scale-[0.99]',
+    teal: 'bg-teal-700 text-white hover:bg-teal-800 active:scale-[0.99]',
+    indigo: 'bg-indigo-700 text-white hover:bg-indigo-800 active:scale-[0.99]'
   };
 
   return (

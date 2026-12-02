@@ -59,25 +59,27 @@ export const AdminPortal: React.FC = () => {
   }, []);
 
   return (
-    <div className="min-h-screen bg-zinc-100 flex flex-col">
+    <div className="min-h-screen md:h-screen md:overflow-hidden bg-[#f4f3ef] text-zinc-900 flex flex-col">
       <AdminHeader onRefresh={fetchLowStockCount} />
 
-      <div className="flex-1 flex flex-col md:flex-row">
+      <div className="flex-1 flex flex-col md:flex-row min-h-0">
         <AdminSidebar
           activeTab={activeTab === 'bins' ? 'destinations' : activeTab === 'analytics' ? 'overview' : activeTab}
           onSelectTab={handleSelectTab}
           lowStockCount={lowStockCount}
         />
 
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 overflow-y-auto max-w-7xl w-full">
-          {(activeTab === 'overview' || activeTab === 'analytics') && <AdminAnalytics />}
-          {activeTab === 'catalog' && <AdminCatalog />}
-          {activeTab === 'inventory' && <AdminInventory />}
-          {activeTab === 'orders' && <AdminOrders />}
-          {activeTab === 'billing' && <AdminBilling />}
-          {activeTab === 'machine-analytics' && <AdminMachineAnalytics />}
-          {(activeTab === 'destinations' || activeTab === 'bins') && <AdminDestinations />}
-          {activeTab === 'settings' && <AdminSettings />}
+        <main className="flex-1 min-w-0 min-h-0 md:overflow-y-auto">
+          <div className="max-w-[1440px] mx-auto p-4 sm:p-6">
+            {(activeTab === 'overview' || activeTab === 'analytics') && <AdminAnalytics />}
+            {activeTab === 'catalog' && <AdminCatalog />}
+            {activeTab === 'inventory' && <AdminInventory />}
+            {activeTab === 'orders' && <AdminOrders />}
+            {activeTab === 'billing' && <AdminBilling />}
+            {activeTab === 'machine-analytics' && <AdminMachineAnalytics />}
+            {(activeTab === 'destinations' || activeTab === 'bins') && <AdminDestinations />}
+            {activeTab === 'settings' && <AdminSettings />}
+          </div>
         </main>
       </div>
     </div>

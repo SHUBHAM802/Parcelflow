@@ -36,7 +36,7 @@ export const AdminMachineAnalytics: React.FC = () => {
         <div>
           <h1 className="text-2xl font-bold text-zinc-900 tracking-tight">Conveyor &amp; Sorter Telemetry Analytics</h1>
           <p className="text-xs text-zinc-500 mt-1">
-            Bay 01 hardware efficiency, ESP32 loop latency, robotic arm cycle duration, and uptime reliability.
+            Bay 01 hardware efficiency, ESP32 loop latency, automated sorter cycle duration, and uptime reliability.
           </p>
         </div>
 
@@ -66,7 +66,7 @@ export const AdminMachineAnalytics: React.FC = () => {
           icon={<Zap className="w-4 h-4 text-amber-600" />}
         />
         <KPICard
-          label="Robotic Success Rate"
+          label="Sorter Success Rate"
           value="99.4%"
           subtext="High-precision deflection"
           icon={<Cpu className="w-4 h-4 text-teal-600" />}
@@ -77,7 +77,7 @@ export const AdminMachineAnalytics: React.FC = () => {
       <div className="bg-white border border-zinc-200/80 rounded-2xl p-6 shadow-xs space-y-4">
         <h3 className="text-base font-bold text-zinc-900">Destination Bin Routing Performance</h3>
         <p className="text-xs text-zinc-500">
-          Distribution of parcels allocated across robotic deflection angles.
+          Distribution of parcels allocated across sorter deflection angles.
         </p>
 
         <div className="overflow-x-auto pt-2">

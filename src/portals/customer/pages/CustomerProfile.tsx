@@ -242,14 +242,16 @@ export const CustomerProfile: React.FC = () => {
               <label className="text-zinc-600 font-medium">City</label>
               <select
                 value={city}
-                onChange={e => setCity(e.target.value)}
+                onChange={e => {
+                  const val = e.target.value;
+                  setCity(val);
+                  setState(val === 'Delhi' ? 'Delhi' : 'Maharashtra');
+                }}
                 className="w-full h-9 px-2 bg-white border border-zinc-300 rounded-lg text-zinc-800"
               >
+                <option value="Maharashtra">Maharashtra</option>
                 <option value="Pune">Pune</option>
                 <option value="Delhi">Delhi</option>
-                <option value="Mumbai">Mumbai</option>
-                <option value="Bengaluru">Bengaluru</option>
-                <option value="Hyderabad">Hyderabad</option>
               </select>
             </div>
             <div>

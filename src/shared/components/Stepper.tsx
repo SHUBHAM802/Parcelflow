@@ -80,7 +80,7 @@ export const OrderTimeline: React.FC<OrderTimelineProps> = ({
     { key: 'PICKED', label: 'Items Picked', desc: 'Retrieved from warehouse racks' },
     { key: 'PACKED', label: 'Packed & Labeled', desc: 'Carton sealed with QR label applied' },
     { key: 'SCANNED', label: 'QR Scanned', desc: 'QR code verified on conveyor belt' },
-    { key: 'SORTED', label: 'Automated Sorting', desc: 'Robotic arm sorted to destination bin' },
+    { key: 'SORTED', label: 'Automated Sorting', desc: 'Automated sorter placed parcel in destination bin' },
     { key: 'DISPATCHED', label: 'Dispatched', desc: 'Handed to outbound transport carrier' },
     { key: 'DELIVERED', label: 'Delivered', desc: 'Successfully delivered to customer' }
   ];

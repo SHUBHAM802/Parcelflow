@@ -1,5 +1,6 @@
 import { Database } from 'sql.js';
 import { hashPassword } from './auth';
+import { VERIFIED_PROJECT_HARDWARE_BOM } from './hardwareBom';
 
 export async function seedDatabase(db: Database) {
   // Check if already seeded
@@ -15,6 +16,7 @@ export async function seedDatabase(db: Database) {
     { id: 'usr-admin-1', name: 'Ananya Iyer', email: 'admin@parcelflow.com', password_hash: hashPassword('demo123'), role: 'admin', phone: '+91 99100 88776' },
     // Additional customers
     { id: 'usr-cust-2', name: 'Priya Deshmukh', email: 'priya.d@gmail.com', password_hash: hashPassword('pass123'), role: 'customer', phone: '+91 98220 12345' },
+    { id: 'usr-shubham-bachche', name: 'Shubham Bachche', email: 'shubham@parcelflow.com', password_hash: hashPassword('demo123'), role: 'customer', phone: '+91 98555 12345' },
     { id: 'usr-cust-3', name: 'Rohan Mehta', email: 'rohan.mehta@yahoo.in', password_hash: hashPassword('pass123'), role: 'customer', phone: '+91 98330 23456' },
     { id: 'usr-cust-4', name: 'Sneha Reddy', email: 'sneha.reddy@outlook.com', password_hash: hashPassword('pass123'), role: 'customer', phone: '+91 98440 34567' },
     { id: 'usr-cust-5', name: 'Amit Verma', email: 'amit.verma@gmail.com', password_hash: hashPassword('pass123'), role: 'customer', phone: '+91 98550 45678' },
@@ -49,28 +51,23 @@ export async function seedDatabase(db: Database) {
     db.run("INSERT INTO categories (id, name, slug) VALUES (?, ?, ?)", [c.id, c.name, c.slug]);
   }
 
-  // 3. Destinations
+  // 3. Destinations (Canonical 3 customer delivery regions)
   const destinations = [
-    { id: 'dest-1', city: 'Pune', bin_label: 'BOX A' },
-    { id: 'dest-2', city: 'Delhi', bin_label: 'BOX B' },
-    { id: 'dest-3', city: 'Mumbai', bin_label: 'BOX C' },
-    { id: 'dest-4', city: 'Bengaluru', bin_label: 'BOX D' },
-    { id: 'dest-5', city: 'Other', bin_label: 'BOX E' }
+    { id: 'dest-1', city: 'Maharashtra', bin_label: 'BIN 1' },
+    { id: 'dest-2', city: 'Pune', bin_label: 'BIN 2' },
+    { id: 'dest-3', city: 'Delhi', bin_label: 'BIN 3' }
   ];
 
   for (const d of destinations) {
     db.run("INSERT INTO destinations (id, city, bin_label) VALUES (?, ?, ?)", [d.id, d.city, d.bin_label]);
   }
 
-  // 3b. Bins (physical prototype - 7 bins with 7-servo kinematic presets)
+  // 3b. Bins (Canonical 4-bin layout: Maharashtra, Pune, Delhi, Disposal)
   const bins = [
-    { id: 'bin-1', bin_number: 1, label: 'DELHI HUB (BIN 1)', category_id: 'cat-electronics', is_overflow: 0, is_disposable_fallback: 0, servo_preset_json: '{"base":35,"shoulder":80,"elbow":110,"wrist_pitch":85,"wrist_roll":90,"gripper":110,"aux":90}' },
-    { id: 'bin-2', bin_number: 2, label: 'MAHARASHTRA HUB (BIN 2)', category_id: 'cat-fashion', is_overflow: 0, is_disposable_fallback: 0, servo_preset_json: '{"base":65,"shoulder":85,"elbow":110,"wrist_pitch":85,"wrist_roll":90,"gripper":110,"aux":90}' },
-    { id: 'bin-3', bin_number: 3, label: 'PUNE METRO (BIN 3)', category_id: 'cat-books', is_overflow: 0, is_disposable_fallback: 0, servo_preset_json: '{"base":90,"shoulder":85,"elbow":115,"wrist_pitch":85,"wrist_roll":90,"gripper":110,"aux":90}' },
-    { id: 'bin-4', bin_number: 4, label: 'NORTH EXPRESS (BIN 4)', category_id: null, is_overflow: 1, is_disposable_fallback: 0, servo_preset_json: '{"base":115,"shoulder":80,"elbow":110,"wrist_pitch":85,"wrist_roll":90,"gripper":110,"aux":90}' },
-    { id: 'bin-5', bin_number: 5, label: 'SOUTH EXPRESS (BIN 5)', category_id: null, is_overflow: 0, is_disposable_fallback: 0, servo_preset_json: '{"base":140,"shoulder":75,"elbow":105,"wrist_pitch":85,"wrist_roll":90,"gripper":110,"aux":90}' },
-    { id: 'bin-6', bin_number: 6, label: 'EAST EXPRESS (BIN 6)', category_id: null, is_overflow: 0, is_disposable_fallback: 0, servo_preset_json: '{"base":160,"shoulder":75,"elbow":100,"wrist_pitch":85,"wrist_roll":90,"gripper":110,"aux":90}' },
-    { id: 'bin-7', bin_number: 7, label: 'DISPOSABLE / REJECT (BIN 7)', category_id: null, is_overflow: 1, is_disposable_fallback: 1, servo_preset_json: '{"base":180,"shoulder":70,"elbow":95,"wrist_pitch":80,"wrist_roll":90,"gripper":110,"aux":90}' },
+    { id: 'bin-1', bin_number: 1, label: 'Maharashtra', category_id: null, is_overflow: 0, is_disposable_fallback: 0, servo_preset_json: '{"base":35,"shoulder":80,"elbow":110,"wrist_pitch":85,"wrist_roll":90,"gripper":110,"aux":90}' },
+    { id: 'bin-2', bin_number: 2, label: 'Pune', category_id: null, is_overflow: 0, is_disposable_fallback: 0, servo_preset_json: '{"base":65,"shoulder":85,"elbow":110,"wrist_pitch":85,"wrist_roll":90,"gripper":110,"aux":90}' },
+    { id: 'bin-3', bin_number: 3, label: 'Delhi', category_id: null, is_overflow: 0, is_disposable_fallback: 0, servo_preset_json: '{"base":95,"shoulder":90,"elbow":110,"wrist_pitch":85,"wrist_roll":90,"gripper":110,"aux":90}' },
+    { id: 'bin-4', bin_number: 4, label: 'Disposal', category_id: null, is_overflow: 0, is_disposable_fallback: 1, servo_preset_json: '{"base":155,"shoulder":70,"elbow":120,"wrist_pitch":70,"wrist_roll":90,"gripper":120,"aux":90}' },
   ];
 
   const binSeedTime = new Date().toISOString().replace('T', ' ').substring(0, 19);
@@ -81,15 +78,11 @@ export async function seedDatabase(db: Database) {
     );
   }
 
-  // 3b-2. Predefined QR Destination Route Profiles (6 standard + 1 disposable fallback)
+  // 3b-2. Canonical QR Destination Route Profiles (Maharashtra, Pune, Delhi; Disposal never has QR labels)
   const routeProfiles = [
-    { id: 'prof-delhi', code: 'DEL', name: 'Delhi Capital Hub', city: 'Delhi', target_bin_id: 'bin-1', is_disposable: 0, payload: 'PF1.ROUTE.DEL.d3l9a8b7c6', notes: 'Priority sorting for Northern NCR hub' },
-    { id: 'prof-maharashtra', code: 'MH', name: 'Maharashtra Regional Gateway', city: 'Mumbai', target_bin_id: 'bin-2', is_disposable: 0, payload: 'PF1.ROUTE.MH.m4h5b6c7d8', notes: 'State distribution for West zone & Mumbai' },
-    { id: 'prof-pune', code: 'PN', name: 'Pune Metro Express', city: 'Pune', target_bin_id: 'bin-3', is_disposable: 0, payload: 'PF1.ROUTE.PN.p9n8e7d6c5', notes: 'Local automated fulfillment for Pune & PCMC' },
-    { id: 'prof-hub4', code: 'HUB4', name: 'Bengaluru Tech Corridor', city: 'Bengaluru', target_bin_id: 'bin-4', is_disposable: 0, payload: 'PF1.ROUTE.HUB4.b4e5n6g7h8', notes: 'South-Central express destination (configurable)' },
-    { id: 'prof-hub5', code: 'HUB5', name: 'Hyderabad Deccan Gateway', city: 'Hyderabad', target_bin_id: 'bin-5', is_disposable: 0, payload: 'PF1.ROUTE.HUB5.h5y6d7e8r9', notes: 'South regional gateway hub (configurable)' },
-    { id: 'prof-hub6', code: 'HUB6', name: 'Kolkata East Terminal', city: 'Kolkata', target_bin_id: 'bin-6', is_disposable: 0, payload: 'PF1.ROUTE.HUB6.k6o7l8k9a0', notes: 'Eastern logistics arterial link (configurable)' },
-    { id: 'prof-fallback', code: 'FALLBACK', name: 'Disposable / Unreadable Reject', city: 'Unknown', target_bin_id: 'bin-7', is_disposable: 1, payload: 'PF1.ROUTE.FALLBACK.f0a1l2l3b4', notes: 'Safety catch-all for damaged/unregistered/foreign barcodes' }
+    { id: 'prof-maharashtra', code: 'MAHARASHTRA', name: 'Maharashtra', city: 'Maharashtra', target_bin_id: 'bin-1', is_disposable: 0, payload: 'PF1.ROUTE.MAHARASHTRA.0000000001', notes: 'Canonical Bin 1 — Maharashtra' },
+    { id: 'prof-pune', code: 'PUNE', name: 'Pune', city: 'Pune', target_bin_id: 'bin-2', is_disposable: 0, payload: 'PF1.ROUTE.PUNE.0000000002', notes: 'Canonical Bin 2 — Pune' },
+    { id: 'prof-delhi', code: 'DELHI', name: 'Delhi', city: 'Delhi', target_bin_id: 'bin-3', is_disposable: 0, payload: 'PF1.ROUTE.DELHI.0000000003', notes: 'Canonical Bin 3 — Delhi' }
   ];
 
   for (const rp of routeProfiles) {
@@ -133,6 +126,7 @@ export async function seedDatabase(db: Database) {
     { id: 'prod-5', name: 'Precision Optical Ergonomic Mouse', category_id: 'cat-electronics', price: 699, discount_percent: 5, rating: 4.3, rating_count: 65, rack: 'Rack A-05', weight: 140, stock: 60, lowStock: 12, image: 'https://images.unsplash.com/photo-1527864550417-7fd91fc51a46?w=500&q=80', desc: 'Dual mode 2.4G and Bluetooth ergonomic vertical wireless mouse.' },
     { id: 'prod-6', name: 'UltraStream 4K HDMI Capture Card', category_id: 'cat-electronics', price: 1499, discount_percent: 12, rating: 4.1, rating_count: 38, rack: 'Rack A-06', weight: 90, stock: 18, lowStock: 8, image: 'https://images.unsplash.com/photo-1544652478-6653e09f18a2?w=500&q=80', desc: 'Plug and play video recording card for streaming, gaming, and conferencing.' },
     { id: 'prod-7', name: 'TrueBass True Wireless Earbuds with ENC', category_id: 'cat-electronics', price: 1199, discount_percent: 25, rating: 4.5, rating_count: 310, rack: 'Rack A-07', weight: 85, stock: 52, lowStock: 15, image: 'https://images.unsplash.com/photo-1590658268037-6bf12165a8df?w=500&q=80', desc: '13mm deep bass titanium drivers with quad mic environmental noise cancellation.' },
+    { id: 'prod-smps-12v-1a', sku: 'SMPS-12V-1A', name: '12V 1A SMPS', category_id: 'cat-electronics', price: 349, discount_percent: 0, rating: 4.7, rating_count: 46, rack: 'Rack A-08', weight: 180, stock: 50, lowStock: 10, image: 'https://images.unsplash.com/photo-1518770660439-4636190af475?w=500&q=80', desc: 'Regulated 12V 1A switched-mode power supply module for industrial automation and conveyor electronics.' },
 
     // Home & Kitchen
     { id: 'prod-8', name: 'ThermaSteel Insulated Water Bottle 1000ml', category_id: 'cat-home', price: 649, discount_percent: 10, rating: 4.7, rating_count: 420, rack: 'Rack B-01', weight: 450, stock: 75, lowStock: 15, image: 'https://images.unsplash.com/photo-1602143407151-7111542de6e8?w=500&q=80', desc: 'Double walled vacuum insulation keeps water cold 24 hrs or piping hot 18 hrs.' },
@@ -175,9 +169,10 @@ export async function seedDatabase(db: Database) {
   ];
 
   for (const p of products) {
-    db.run(`INSERT INTO products (id, name, category_id, description, price, discount_percent, rating, rating_count, image_url, warehouse_rack_location, weight_grams)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [p.id, p.name, p.category_id, p.desc, p.price, p.discount_percent, p.rating, p.rating_count, p.image, p.rack, p.weight]);
+    const productSku = (p as any).sku || `PF-SKU-${p.id.replace(/^prod-/i, '').toUpperCase()}`;
+    db.run(`INSERT INTO products (id, sku, name, category_id, description, price, discount_percent, rating, rating_count, image_url, warehouse_rack_location, weight_grams)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [p.id, productSku, p.name, p.category_id, p.desc, p.price, p.discount_percent, p.rating, p.rating_count, p.image, p.rack, p.weight]);
 
     db.run(`INSERT INTO inventory (product_id, stock_quantity, low_stock_threshold) VALUES (?, ?, ?)`,
       [p.id, p.stock, p.lowStock]);
@@ -202,11 +197,12 @@ export async function seedDatabase(db: Database) {
     { id: 'addr-1', customer_id: 'usr-customer-1', label: 'Home', full_name: 'Rahul Sharma', phone: '+91 98765 43210', line1: 'Flat 402, Rohan Viti', line2: 'Aundh Ravet Road', city: 'Pune', state: 'Maharashtra', pincode: '411007', is_default: 1 },
     { id: 'addr-2', customer_id: 'usr-customer-1', label: 'Work', full_name: 'Rahul Sharma', phone: '+91 98765 43210', line1: 'Tower 3, Hinjawadi Phase 2', line2: 'Tech Park', city: 'Pune', state: 'Maharashtra', pincode: '411057', is_default: 0 },
     { id: 'addr-3', customer_id: 'usr-cust-2', label: 'Home', full_name: 'Priya Deshmukh', phone: '+91 98220 12345', line1: '12-B, Prabhat Road', line2: 'Near Deccan Gymkhana', city: 'Pune', state: 'Maharashtra', pincode: '411004', is_default: 1 },
-    { id: 'addr-4', customer_id: 'usr-cust-3', label: 'Home', full_name: 'Rohan Mehta', phone: '+91 98330 23456', line1: '404, Sea Breeze Apts', line2: 'Bandra West', city: 'Mumbai', state: 'Maharashtra', pincode: '400050', is_default: 1 },
-    { id: 'addr-5', customer_id: 'usr-cust-4', label: 'Home', full_name: 'Sneha Reddy', phone: '+91 98440 34567', line1: 'Plot 78, Indiranagar 100ft Rd', line2: 'Near Metro', city: 'Bengaluru', state: 'Karnataka', pincode: '560038', is_default: 1 },
+    { id: 'addr-4', customer_id: 'usr-cust-3', label: 'Home', full_name: 'Rohan Mehta', phone: '+91 98330 23456', line1: '404, Sea Breeze Apts', line2: 'Bandra West', city: 'Maharashtra', state: 'Maharashtra', pincode: '400050', is_default: 1 },
+    { id: 'addr-5', customer_id: 'usr-cust-4', label: 'Home', full_name: 'Sneha Reddy', phone: '+91 98440 34567', line1: 'Plot 78, FC Road', line2: 'Near Goodluck Chowk', city: 'Pune', state: 'Maharashtra', pincode: '411004', is_default: 1 },
     { id: 'addr-6', customer_id: 'usr-cust-5', label: 'Home', full_name: 'Amit Verma', phone: '+91 98550 45678', line1: 'C-24, Greater Kailash 1', line2: 'M-Block Market', city: 'Delhi', state: 'Delhi', pincode: '110048', is_default: 1 },
     { id: 'addr-7', customer_id: 'usr-cust-6', label: 'Home', full_name: 'Pooja Gupta', phone: '+91 98660 56789', line1: '501, Golf Links Residency', line2: 'Cyber Hub', city: 'Delhi', state: 'Delhi', pincode: '122002', is_default: 1 },
-    { id: 'addr-8', customer_id: 'usr-cust-7', label: 'Home', full_name: 'Arjun Nair', phone: '+91 98770 67890', line1: '23, Jubilee Hills Road 36', line2: 'Near Metro', city: 'Other', state: 'Telangana', pincode: '500033', is_default: 1 }
+    { id: 'addr-8', customer_id: 'usr-cust-7', label: 'Home', full_name: 'Arjun Nair', phone: '+91 98770 67890', line1: '23, Marine Drive Road', line2: 'South Zone', city: 'Maharashtra', state: 'Maharashtra', pincode: '400020', is_default: 1 },
+    { id: 'addr-shubham-1', customer_id: 'usr-shubham-bachche', label: 'Home', full_name: 'Shubham Bachche', phone: '+91 98555 12345', line1: 'A-203, Savli Heights', line2: ' near Western Express Highway', city: 'Mumbai', state: 'Maharashtra', pincode: '400067', is_default: 1 }
   ];
 
   for (const a of addresses) {
@@ -216,8 +212,9 @@ export async function seedDatabase(db: Database) {
   }
 
   // 7. Seed ~70 Historical Orders across past 30 days
-  const cities = ['Pune', 'Delhi', 'Mumbai', 'Bengaluru', 'Other'];
-  const binMap: Record<string, string> = { 'Pune': 'BOX A', 'Delhi': 'BOX B', 'Mumbai': 'BOX C', 'Bengaluru': 'BOX D', 'Other': 'BOX E' };
+  const cities = ['Maharashtra', 'Pune', 'Delhi'];
+  const binMap: Record<string, string> = { 'Maharashtra': 'Maharashtra', 'Pune': 'Pune', 'Delhi': 'Delhi' };
+  const binIdMap: Record<string, string> = { 'Maharashtra': 'bin-1', 'Pune': 'bin-2', 'Delhi': 'bin-3' };
   const statuses = [
     'DELIVERED', 'DELIVERED', 'DELIVERED', 'DELIVERED', 'DELIVERED',
     'DISPATCHED', 'SORTED', 'ON_CONVEYOR', 'PACKED', 'PICKED', 'PICKING', 'CONFIRMED'
@@ -225,12 +222,16 @@ export async function seedDatabase(db: Database) {
 
   // Specific active orders for demo clarity
   const predefinedOrders = [
-    { id: 'ORD-10241', cust: 'usr-customer-1', city: 'Pune', status: 'ON_CONVEYOR', pay: 'PAID', method: 'UPI', prodId: 'prod-1', qty: 1, daysAgo: 0, bin: 'BOX A' },
-    { id: 'ORD-10242', cust: 'usr-customer-1', city: 'Mumbai', status: 'PACKED', pay: 'PAID', method: 'CARD', prodId: 'prod-8', qty: 2, daysAgo: 0, bin: null },
-    { id: 'ORD-10243', cust: 'usr-cust-2', city: 'Delhi', status: 'PICKING', pay: 'PAID', method: 'UPI', prodId: 'prod-20', qty: 1, daysAgo: 0, bin: null },
-    { id: 'ORD-10244', cust: 'usr-cust-3', city: 'Bengaluru', status: 'CONFIRMED', pay: 'PAID', method: 'COD', prodId: 'prod-30', qty: 1, daysAgo: 0, bin: null },
-    { id: 'ORD-10245', cust: 'usr-customer-1', city: 'Pune', status: 'DELIVERED', pay: 'PAID', method: 'UPI', prodId: 'prod-21', qty: 1, daysAgo: 4, bin: 'BOX A' },
-    { id: 'ORD-10246', cust: 'usr-customer-1', city: 'Pune', status: 'DELIVERED', pay: 'PAID', method: 'CARD', prodId: 'prod-32', qty: 2, daysAgo: 12, bin: 'BOX A' }
+    { id: 'ORD-10241', cust: 'usr-customer-1', city: 'Pune', status: 'ON_CONVEYOR', pay: 'PAID', method: 'UPI', prodId: 'prod-1', qty: 1, daysAgo: 0, bin: 'Pune', binId: 'bin-2' },
+    { id: 'ORD-10242', cust: 'usr-customer-1', city: 'Maharashtra', status: 'PACKED', pay: 'PAID', method: 'CARD', prodId: 'prod-8', qty: 2, daysAgo: 0, bin: 'Maharashtra', binId: 'bin-1' },
+    { id: 'ORD-10243', cust: 'usr-cust-2', city: 'Delhi', status: 'PICKING', pay: 'PAID', method: 'UPI', prodId: 'prod-20', qty: 1, daysAgo: 0, bin: 'Delhi', binId: 'bin-3' },
+    { id: 'ORD-10244', cust: 'usr-cust-3', city: 'Pune', status: 'CONFIRMED', pay: 'PAID', method: 'COD', prodId: 'prod-30', qty: 1, daysAgo: 0, bin: 'Pune', binId: 'bin-2' },
+    { id: 'ORD-10245', cust: 'usr-customer-1', city: 'Pune', status: 'DELIVERED', pay: 'PAID', method: 'UPI', prodId: 'prod-21', qty: 1, daysAgo: 4, bin: 'Pune', binId: 'bin-2' },
+    { id: 'ORD-10246', cust: 'usr-customer-1', city: 'Pune', status: 'DELIVERED', pay: 'PAID', method: 'CARD', prodId: 'prod-32', qty: 2, daysAgo: 12, bin: 'Pune', binId: 'bin-2' },
+    // Shubham Bachche demonstration orders
+    { id: 'ORD-SHUBHAM-1', cust: 'usr-shubham-bachche', city: 'Maharashtra', status: 'ON_CONVEYOR', pay: 'PAID', method: 'UPI', prodId: 'prod-smps-12v-1a', qty: 1, daysAgo: 0, bin: 'Maharashtra', binId: 'bin-1' },
+    { id: 'ORD-SHUBHAM-2', cust: 'usr-shubham-bachche', city: 'Pune', status: 'PACKED', pay: 'PAID', method: 'CARD', prodId: 'prod-2', qty: 1, daysAgo: 0, bin: 'Pune', binId: 'bin-2' },
+    { id: 'ORD-SHUBHAM-3', cust: 'usr-shubham-bachche', city: 'Delhi', status: 'PICKING', pay: 'PAID', method: 'UPI', prodId: 'prod-20', qty: 1, daysAgo: 0, bin: 'Delhi', binId: 'bin-3' }
   ];
 
   let orderCount = 10100;
@@ -245,9 +246,9 @@ export async function seedDatabase(db: Database) {
     const d = new Date(now.getTime() - o.daysAgo * 86400000);
     const dateStr = d.toISOString().replace('T', ' ').substring(0, 19);
 
-    db.run(`INSERT INTO orders (id, customer_id, address_id, destination_city, status, payment_status, payment_method, subtotal, gst_amount, total_amount, assigned_bin, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [o.id, o.cust, 'addr-1', o.city, o.status, o.pay, o.method, subtotal, gst, total, o.bin, dateStr, dateStr]);
+    db.run(`INSERT INTO orders (id, customer_id, address_id, destination_city, status, payment_status, payment_method, subtotal, gst_amount, total_amount, assigned_bin, assigned_bin_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [o.id, o.cust, 'addr-1', o.city, o.status, o.pay, o.method, subtotal, gst, total, o.bin, o.binId, dateStr, dateStr]);
 
     db.run(`INSERT INTO order_items (id, order_id, product_id, quantity, unit_price) VALUES (?, ?, ?, ?, ?)`,
       [`item-${o.id}-1`, o.id, prod.id, o.qty, prod.price]);
@@ -277,9 +278,9 @@ export async function seedDatabase(db: Database) {
 
     // Sorting log if sorted or beyond
     if (['SORTED', 'DISPATCHED', 'DELIVERED'].includes(o.status)) {
-      db.run(`INSERT INTO sorting_logs (id, order_id, detected_at, destination_city, assigned_bin, sort_result, duration_ms)
-        VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [`sort-${o.id}`, o.id, dateStr, o.city, binMap[o.city] || 'BOX E', 'SUCCESS', 1420]);
+      db.run(`INSERT INTO sorting_logs (id, order_id, detected_at, destination_city, assigned_bin, assigned_bin_id, sort_result, duration_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [`sort-${o.id}`, o.id, dateStr, o.city, binMap[o.city] || 'Pune', binIdMap[o.city] || 'bin-2', 'SUCCESS', 1420]);
     }
   }
 
@@ -290,6 +291,7 @@ export async function seedDatabase(db: Database) {
     const cust = users[Math.floor(Math.random() * (users.length - 3)) + 3]; // pick from non-operator/admin
     const city = cities[Math.floor(Math.random() * cities.length)];
     const bin = binMap[city];
+    const binId = binIdMap[city];
     const daysAgo = Math.floor(Math.random() * 28) + 1;
     const status = daysAgo > 3 ? 'DELIVERED' : statuses[Math.floor(Math.random() * statuses.length)];
     const pay = 'PAID';
@@ -303,9 +305,9 @@ export async function seedDatabase(db: Database) {
     const d = new Date(now.getTime() - daysAgo * 86400000 - Math.random() * 3600000 * 12);
     const dateStr = d.toISOString().replace('T', ' ').substring(0, 19);
 
-    db.run(`INSERT INTO orders (id, customer_id, address_id, destination_city, status, payment_status, payment_method, subtotal, gst_amount, total_amount, assigned_bin, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [orderId, cust.id, 'addr-1', city, status, pay, method, subtotal, gst, total, bin, dateStr, dateStr]);
+    db.run(`INSERT INTO orders (id, customer_id, address_id, destination_city, status, payment_status, payment_method, subtotal, gst_amount, total_amount, assigned_bin, assigned_bin_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [orderId, cust.id, 'addr-1', city, status, pay, method, subtotal, gst, total, bin, binId, dateStr, dateStr]);
 
     db.run(`INSERT INTO order_items (id, order_id, product_id, quantity, unit_price) VALUES (?, ?, ?, ?, ?)`,
       [`item-${orderId}-1`, orderId, prod.id, qty, prod.price]);
@@ -316,26 +318,23 @@ export async function seedDatabase(db: Database) {
       [`hist-${orderId}-2`, orderId, 'CONFIRMED', 'Payment verified', dateStr]);
 
     if (status === 'DELIVERED' || status === 'DISPATCHED' || status === 'SORTED') {
-      db.run(`INSERT INTO sorting_logs (id, order_id, detected_at, destination_city, assigned_bin, sort_result, duration_ms)
-        VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [`sort-${orderId}`, orderId, dateStr, city, bin, 'SUCCESS', Math.floor(Math.random() * 800) + 1100]);
+      db.run(`INSERT INTO sorting_logs (id, order_id, detected_at, destination_city, assigned_bin, assigned_bin_id, sort_result, duration_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [`sort-${orderId}`, orderId, dateStr, city, bin, binId, 'SUCCESS', Math.floor(Math.random() * 800) + 1100]);
     }
 
     db.run(`INSERT INTO invoices (id, order_id, gstin, issued_at) VALUES (?, ?, ?, ?)`,
       [`INV-2026-${orderCount}`, orderId, '27AABCP1234F1Z9', dateStr]);
   }
 
-  // 8. Alerts
-  const alerts = [
-    { id: 'alt-1', type: 'LOW_STOCK', severity: 'warning', message: 'NovaSync Smart Watch stock reached critical threshold (4 units remaining).', resolved: 0, created_at: new Date(now.getTime() - 3600000 * 2).toISOString().replace('T', ' ').substring(0, 19) },
-    { id: 'alt-2', type: 'LOW_STOCK', severity: 'warning', message: 'BaristaTouch French Press stock reached critical threshold (3 units remaining).', resolved: 0, created_at: new Date(now.getTime() - 3600000 * 5).toISOString().replace('T', ' ').substring(0, 19) },
-    { id: 'alt-3', type: 'SORT_FAILED', severity: 'critical', message: 'Optical IR barcode reflection missed on Conveyor Line 1. Manual check required.', resolved: 1, created_at: new Date(now.getTime() - 3600000 * 24).toISOString().replace('T', ' ').substring(0, 19) },
-    { id: 'alt-4', type: 'MACHINE_OFFLINE', severity: 'info', message: 'Conveyor motor routine 15-minute diagnostic self-test passed.', resolved: 1, created_at: new Date(now.getTime() - 3600000 * 48).toISOString().replace('T', ' ').substring(0, 19) }
-  ];
-
-  for (const a of alerts) {
-    db.run(`INSERT INTO alerts (id, type, severity, message, resolved, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-      [a.id, a.type, a.severity, a.message, a.resolved, a.created_at]);
+  // 8. Seed initial low-stock alerts only if stock is genuinely low (no fake resolved demo alerts)
+  const lowProducts = products.filter(p => p.stock <= p.lowStock);
+  for (const lp of lowProducts) {
+    db.run(
+      `INSERT INTO alerts (id, type, severity, message, resolved, is_read, product_id, dedupe_key, created_at)
+       VALUES (?, 'LOW_STOCK', 'warning', ?, 0, 0, ?, ?, ?)`,
+      [`alt-seed-${lp.id}`, `Low stock alert for "${lp.name}": ${lp.stock} remaining.`, lp.id, `stock-low-${lp.id}`, binSeedTime]
+    );
   }
 
   // 9. Machine status logs
@@ -354,5 +353,27 @@ export async function seedDatabase(db: Database) {
   for (const e of expenses) {
     db.run(`INSERT INTO expenses (id, category, description, amount, date) VALUES (?, ?, ?, ?, ?)`,
       [e.id, e.category, e.description, e.amount, e.date]);
+  }
+
+  // 11. Verified Project Electronics / Hardware BOM Inventory
+  for (const hw of VERIFIED_PROJECT_HARDWARE_BOM) {
+    db.run(
+      `INSERT OR IGNORE INTO hardware_inventory
+        (id, name, category, part_number, verified_quantity, spare_quantity, usage_status, location, pin_mapping, notes, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        hw.id,
+        hw.name,
+        hw.category,
+        hw.part_number,
+        hw.verified_quantity,
+        hw.spare_quantity,
+        hw.usage_status,
+        hw.location,
+        hw.pin_mapping,
+        hw.notes,
+        binSeedTime
+      ]
+    );
   }
 }

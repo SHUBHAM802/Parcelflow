@@ -1,23 +1,25 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   LayoutDashboard,
-  ListOrdered,
+  PackageCheck,
+  QrCode,
   ScanLine,
   Boxes,
-  QrCode,
-  Cpu,
-  PackageCheck,
-  AlertTriangle,
-  History
+  ShieldAlert,
+  History,
+  Menu,
+  X
 } from 'lucide-react';
+import { NavItem } from '../../../shared/components/NavItem';
+
+export { NavItem };
 
 interface OperatorSidebarProps {
   activeTab: string;
   onSelectTab: (tab: string) => void;
   badgeCounts?: {
-    queue?: number;
-    picking?: number;
     packing?: number;
+    labels?: number;
     alerts?: number;
   };
 }
@@ -27,96 +29,106 @@ export const OperatorSidebar: React.FC<OperatorSidebarProps> = ({
   onSelectTab,
   badgeCounts
 }) => {
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const counts = badgeCounts || {};
+
   const menuItems = [
-    { id: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard className="w-4 h-4" /> },
-    {
-      id: 'queue',
-      label: 'Orders Queue',
-      icon: <ListOrdered className="w-4 h-4" />,
-      count: counts.queue
-    },
-    {
-      id: 'picking',
-      label: 'Picking Screen',
-      icon: <ScanLine className="w-4 h-4" />,
-      count: counts.picking
-    },
-    {
-      id: 'packing',
-      label: 'Packing Bay',
-      icon: <Boxes className="w-4 h-4" />,
-      count: counts.packing
-    },
+    { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     {
       id: 'labels',
       label: 'Label Studio',
-      icon: <QrCode className="w-4 h-4 text-teal-400" />
+      icon: QrCode,
+      badge: counts.labels,
+      badgeVariant: 'accent' as const
     },
     {
       id: 'conveyor',
-      label: 'Conveyor & Robot',
-      icon: <Cpu className="w-4 h-4 text-teal-400" />,
-      highlight: true
+      label: 'Conveyor & Camera',
+      icon: ScanLine
     },
-    { id: 'inventory', label: 'Floor Inventory', icon: <PackageCheck className="w-4 h-4" /> },
+    { id: 'inventory', label: 'Floor Inventory', icon: Boxes },
     {
       id: 'alerts',
       label: 'System Alerts',
-      icon: <AlertTriangle className="w-4 h-4" />,
-      count: counts.alerts,
-      countVariant: 'danger'
+      icon: ShieldAlert,
+      badge: counts.alerts,
+      badgeVariant: 'danger' as const
     },
-    { id: 'logs', label: 'Audit Logs', icon: <History className="w-4 h-4" /> }
+    { id: 'logs', label: 'Audit Logs', icon: History }
   ];
 
+  const activeItem = menuItems.find(m => m.id === activeTab) || menuItems[0];
+
+  const handleSelect = (id: string) => {
+    onSelectTab(id);
+    setMobileMenuOpen(false);
+  };
+
   return (
-    <aside className="w-60 bg-zinc-950 text-zinc-300 border-r border-zinc-800 flex flex-col shrink-0 min-h-[calc(100vh-80px)] p-3">
-      <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-500 px-3 py-2">
-        Warehouse Operations
+    <aside className="w-full md:w-[245px] shrink-0 bg-[#141619] text-zinc-300 border-b md:border-b-0 md:border-r border-zinc-800 flex flex-col md:h-full md:overflow-hidden">
+      {/* Mobile Compact Header Trigger (< 768px) */}
+      <div className="flex md:hidden items-center justify-between px-4 py-2.5 bg-[#141619]">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <activeItem.icon className="w-[18px] h-[18px] text-teal-400 shrink-0" strokeWidth={1.9} />
+          <span className="text-[13px] font-semibold text-white truncate">{activeItem.label}</span>
+          {activeItem.badge !== undefined && activeItem.badge > 0 && (
+            <span className="px-1.5 py-0.5 rounded bg-zinc-800 border border-zinc-700 text-[11px] font-mono text-zinc-200">
+              {activeItem.badge}
+            </span>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={() => setMobileMenuOpen(v => !v)}
+          aria-expanded={mobileMenuOpen}
+          aria-label="Toggle warehouse navigation"
+          className="inline-flex items-center gap-1.5 px-2.5 h-8 rounded-md bg-zinc-900 border border-zinc-700 text-xs font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+        >
+          {mobileMenuOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
+          <span>Stations</span>
+        </button>
       </div>
 
-      <nav className="space-y-1 flex-1">
-        {menuItems.map(item => {
-          const isActive = activeTab === item.id;
-          return (
-            <button
+      {/* Desktop Top Section Heading */}
+      <div className="hidden md:block shrink-0 px-4 pt-4 pb-2">
+        <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 block">
+          Warehouse Operations
+        </span>
+      </div>
+
+      {/* Navigation Region — Fixed height items, top-aligned, scrollable if tall */}
+      <div
+        className={`${
+          mobileMenuOpen ? 'block border-t border-zinc-800/80 pb-3' : 'hidden'
+        } md:block flex-1 min-h-0 overflow-y-auto px-3 py-2 md:py-1`}
+      >
+        <nav className="flex flex-col gap-1" aria-label="Operator portal stations">
+          {menuItems.map(item => (
+            <NavItem
               key={item.id}
-              onClick={() => onSelectTab(item.id)}
-              className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
-                isActive
-                  ? 'bg-teal-600 text-white shadow-xs font-semibold'
-                  : item.highlight
-                  ? 'text-teal-300 hover:bg-zinc-900 hover:text-white'
-                  : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100'
-              }`}
-            >
-              <div className="flex items-center gap-2.5">
-                {item.icon}
-                <span>{item.label}</span>
-              </div>
+              id={item.id}
+              label={item.label}
+              icon={item.icon}
+              isActive={activeTab === item.id}
+              onSelect={handleSelect}
+              badge={item.badge}
+              badgeVariant={item.badgeVariant || 'neutral'}
+              accentColor="teal"
+            />
+          ))}
+        </nav>
+      </div>
 
-              {item.count !== undefined && item.count > 0 && (
-                <span
-                  className={`text-[10px] font-bold px-1.5 py-0.2 rounded font-mono ${
-                    item.countVariant === 'danger'
-                      ? 'bg-red-950 text-red-400 border border-red-800'
-                      : isActive
-                      ? 'bg-white/20 text-white'
-                      : 'bg-zinc-800 text-zinc-300'
-                  }`}
-                >
-                  {item.count}
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </nav>
-
-      <div className="pt-4 border-t border-zinc-800/80 px-3 py-2 text-[11px] text-zinc-500 space-y-1">
-        <p>ESP32 Firmware: <strong className="text-zinc-400 font-mono">v2.4.1</strong></p>
-        <p>Servo Controller: <strong className="text-teal-400 font-mono">PCA9685</strong></p>
+      {/* Bottom Canonical Routing Reference (Pinned cleanly at bottom on Desktop) */}
+      <div className="hidden md:block shrink-0 border-t border-zinc-800/90 px-4 py-3 text-[11px] text-zinc-400 space-y-1 bg-[#111316]">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-zinc-500">QR Hubs:</span>
+          <span className="font-mono text-zinc-200 font-medium">MH &bull; PN &bull; DEL</span>
+        </div>
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-zinc-500">Reject Bin:</span>
+          <span className="font-mono text-rose-400 font-medium">Bin 4 (Disposal)</span>
+        </div>
       </div>
     </aside>
   );

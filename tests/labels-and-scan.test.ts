@@ -53,7 +53,7 @@ describe('Labels, Payload Verification & Optical Scan Pipeline', () => {
 
       run(`
         INSERT INTO orders (id, customer_id, total_amount, subtotal, gst_amount, status, payment_status, destination_city, created_at, updated_at)
-        VALUES (?, 'usr-cust-demo', 1499, 1200, 299, 'PACKED', 'PAID', 'Mumbai', ?, ?)
+        VALUES (?, 'usr-cust-demo', 1499, 1200, 299, 'PACKED', 'PAID', 'Maharashtra', ?, ?)
       `, [testOrderId, now, now]);
 
       // Call createOrGetLabel first time
@@ -183,53 +183,60 @@ describe('Labels, Payload Verification & Optical Scan Pipeline', () => {
     });
   });
 
-  describe('2.1 Category-Based Destination Bin Routing', () => {
-    it('maps all 4 bins correctly: Bin1 Electronics, Bin2 Fashion, Bin3 Books, Bin4 Overflow', () => {
-      const bin1 = queryOne<{ category_id: string; is_overflow: number }>("SELECT category_id, is_overflow FROM bins WHERE bin_number = 1");
-      const bin2 = queryOne<{ category_id: string; is_overflow: number }>("SELECT category_id, is_overflow FROM bins WHERE bin_number = 2");
-      const bin3 = queryOne<{ category_id: string; is_overflow: number }>("SELECT category_id, is_overflow FROM bins WHERE bin_number = 3");
-      const bin4 = queryOne<{ category_id: string | null; is_overflow: number }>("SELECT category_id, is_overflow FROM bins WHERE bin_number = 4");
+  describe('2.1 Destination-Based Canonical 4-Bin Routing', () => {
+    it('maps bins 1-3 to Maharashtra, Pune, Delhi and bin 4 to Disposal (no category routing)', () => {
+      const bin1 = queryOne<{ label: string; category_id: string | null; is_active: number }>("SELECT label, category_id, is_active FROM bins WHERE bin_number = 1");
+      const bin2 = queryOne<{ label: string; category_id: string | null; is_active: number }>("SELECT label, category_id, is_active FROM bins WHERE bin_number = 2");
+      const bin3 = queryOne<{ label: string; category_id: string | null; is_active: number }>("SELECT label, category_id, is_active FROM bins WHERE bin_number = 3");
+      const bin4 = queryOne<{ label: string; is_disposable_fallback: number; is_active: number }>("SELECT label, is_disposable_fallback, is_active FROM bins WHERE bin_number = 4");
+      const inactiveExtra = query<{ id: string }>("SELECT id FROM bins WHERE bin_number > 4 AND is_active = 1");
 
-      expect(bin1?.category_id).toBe('cat-electronics');
-      expect(bin2?.category_id).toBe('cat-fashion');
-      expect(bin3?.category_id).toBe('cat-books');
-      expect(bin4?.is_overflow).toBe(1);
+      expect(bin1?.label).toBe('Maharashtra');
+      expect(bin1?.is_active).toBe(1);
+      expect(bin1?.category_id).toBeNull();
+      expect(bin2?.label).toBe('Pune');
+      expect(bin2?.is_active).toBe(1);
+      expect(bin3?.label).toBe('Delhi');
+      expect(bin3?.is_active).toBe(1);
+      expect(bin4?.label).toBe('Disposal');
+      expect(bin4?.is_disposable_fallback).toBe(1);
+      expect(bin4?.is_active).toBe(1);
+      expect(inactiveExtra.length).toBe(0);
     });
 
-    it('every seeded product in the database resolves to a valid destination bin', () => {
-      const products = query<{ id: string; name: string; category_id: string }>("SELECT id, name, category_id FROM products");
+    it('routes orders strictly by destination_city (Maharashtra->Bin 1, Pune->Bin 2, Delhi->Bin 3) across all products', () => {
+      const products = query<{ id: string; name: string; category_id: string }>("SELECT id, name, category_id FROM products LIMIT 6");
       expect(products.length).toBeGreaterThan(0);
 
       const now = new Date().toISOString().replace('T', ' ').substring(0, 19);
+      const destinations = [
+        { city: 'Maharashtra', expectedBin: 1 },
+        { city: 'Pune', expectedBin: 2 },
+        { city: 'Delhi', expectedBin: 3 }
+      ];
 
       for (const product of products) {
-        const testOrderId = `ORD-ROUTE-${product.id}-${Date.now()}`;
-        run(`
-          INSERT INTO orders (id, customer_id, total_amount, subtotal, gst_amount, status, payment_status, destination_city, created_at, updated_at)
-          VALUES (?, 'usr-cust-demo', 999, 800, 199, 'PACKED', 'PAID', 'Mumbai', ?, ?)
-        `, [testOrderId, now, now]);
+        for (const dest of destinations) {
+          const testOrderId = `ORD-ROUTE-${product.id}-${dest.city}-${Date.now()}`;
+          run(`
+            INSERT INTO orders (id, customer_id, total_amount, subtotal, gst_amount, status, payment_status, destination_city, created_at, updated_at)
+            VALUES (?, 'usr-cust-demo', 999, 800, 199, 'PACKED', 'PAID', ?, ?, ?)
+          `, [testOrderId, dest.city, now, now]);
 
-        run(`
-          INSERT INTO order_items (id, order_id, product_id, quantity, unit_price)
-          VALUES (?, ?, ?, 1, 800)
-        `, [`item-${testOrderId}`, testOrderId, product.id]);
+          run(`
+            INSERT INTO order_items (id, order_id, product_id, quantity, unit_price)
+            VALUES (?, ?, ?, 1, 800)
+          `, [`item-${testOrderId}`, testOrderId, product.id]);
 
-        const routing = resolveRoutingBin(testOrderId);
-        expect(routing, `Product ${product.id} (${product.name}) in category ${product.category_id} must resolve to a bin`).not.toBeNull();
-        expect(routing?.binNumber).toBeGreaterThanOrEqual(1);
-        expect(routing?.binNumber).toBeLessThanOrEqual(4);
-
-        if (product.category_id === 'cat-electronics') {
-          expect(routing?.binNumber).toBe(1);
-        } else if (product.category_id === 'cat-fashion') {
-          expect(routing?.binNumber).toBe(2);
-        } else if (product.category_id === 'cat-books') {
-          expect(routing?.binNumber).toBe(3);
-        } else {
-          // Home & Kitchen, Fitness, Accessories -> Overflow
-          expect(routing?.binNumber).toBe(4);
+          const routing = resolveRoutingBin(testOrderId);
+          expect(routing, `Order for ${dest.city} must resolve to Bin ${dest.expectedBin}`).not.toBeNull();
+          expect(routing?.binNumber).toBe(dest.expectedBin);
+          expect(routing?.binLabel).toBe(dest.city);
         }
       }
+
+      // Non-canonical destinations (including Disposal and Mumbai) never resolve to a printable QR bin
+      expect(() => generateLabelPayload('PF-TEST-DISP', 'DISPOSAL')).toThrow();
     });
   });
 });

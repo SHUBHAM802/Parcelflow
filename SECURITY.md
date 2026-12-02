@@ -129,15 +129,17 @@ Customer A can never query, view, modify, or delete Customer B's data.
 ### Environment Variables
 | Variable | Purpose |
 |---|---|
-| `JWT_SECRET` | HMAC-SHA256 signing key for JWT tokens |
+| `JWT_SECRET` | HMAC-SHA256 signing key for JWT tokens (min 32 characters, required) |
+| `LABEL_SECRET` | HMAC-SHA256 signing key for shipping QR payload integrity (min 32 characters, required) |
+| `DEVICE_TOKEN` | Bearer device token for ESP32 microcontroller `X-Device-Token` authentication |
 | `PORT` | Server listening port |
-| `NODE_ENV` | Environment mode (development/production) |
+| `NODE_ENV` | Environment mode (development/production/test) |
 | `DATABASE_PATH` | SQLite file path |
 
 ### Security Rules
 - `.env` is listed in `.gitignore` — never committed to version control
 - `.env.example` provides the template without actual secret values
-- `JWT_SECRET` has a default fallback for development only
+- `JWT_SECRET` and `LABEL_SECRET` are strictly validated by the Zod configuration loader at boot with no hardcoded fallback default (requires min 32 characters)
 - No API keys, database credentials, or secrets are embedded in frontend code
 - Frontend communicates only via `/api/*` endpoints; no direct database access
 

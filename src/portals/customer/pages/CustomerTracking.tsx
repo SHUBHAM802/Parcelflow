@@ -114,7 +114,7 @@ export const CustomerTracking: React.FC<CustomerTrackingProps> = ({
     );
   }
 
-  const isConveyorActive = ['ON_CONVEYOR', 'DETECTED', 'SORTING'].includes(order.status);
+  const isConveyorActive = ['ON_CONVEYOR', 'IR1_DETECTED', 'SCANNING', 'ROUTE_IDENTIFIED', 'SCANNED', 'DETECTED', 'AT_PICK_POINT', 'SORTING'].includes(order.status);
 
   return (
     <div className="max-w-4xl mx-auto space-y-8 pb-16">
@@ -170,7 +170,7 @@ export const CustomerTracking: React.FC<CustomerTrackingProps> = ({
               <div>
                 <h4 className="text-sm font-semibold">Live Warehouse Automation Active</h4>
                 <p className="text-xs text-teal-800 mt-0.5">
-                  Your parcel is on the motorized conveyor belt undergoing infrared scanning and robotic arm sorting for {order.destination_city}.
+                  Your parcel is on the motorized conveyor belt undergoing infrared scanning and automated bin sorting for {order.destination_city}.
                 </p>
               </div>
             </div>
@@ -179,6 +179,20 @@ export const CustomerTracking: React.FC<CustomerTrackingProps> = ({
                 Target: {order.assigned_bin}
               </span>
             )}
+          </div>
+        )}
+
+        {order.status === 'DISPOSED' && (
+          <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 flex items-center justify-between gap-4">
+            <div>
+              <h4 className="text-sm font-semibold">Parcel Diverted to Disposal / Manual Inspection (Bin 4)</h4>
+              <p className="text-xs text-rose-800 mt-0.5">
+                This parcel could not complete automated destination scanning and was safely diverted to Bin 4 for warehouse review.
+              </p>
+            </div>
+            <span className="bg-white text-rose-800 font-bold px-3 py-1 rounded-lg text-xs border border-rose-200 shrink-0 font-mono">
+              Disposal (Bin 4)
+            </span>
           </div>
         )}
 

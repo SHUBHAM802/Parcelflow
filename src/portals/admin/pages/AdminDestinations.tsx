@@ -161,10 +161,10 @@ export const AdminDestinations: React.FC = () => {
         <div>
           <h1 className="text-2xl font-bold text-zinc-900 tracking-tight flex items-center gap-2.5">
             <Compass className="w-6 h-6 text-teal-700" />
-            <span>Destination Route Profiles &amp; 7-Servo Calibration</span>
+            <span>Canonical 4-Bin Routing &amp; 7-Servo Calibration</span>
           </h1>
           <p className="text-xs text-zinc-500 mt-1">
-            Real-world smart parcel sorting configuration for 6 destination profiles, disposable fallback reject bin, and 7-axis PCA9685 arm kinematics.
+            Canonical 4-bin layout (Bin 1 Maharashtra, Bin 2 Pune, Bin 3 Delhi, Bin 4 Disposal) and 7-axis PCA9685 kinematics. Disposal never uses QR labels.
           </p>
         </div>
 
@@ -186,7 +186,7 @@ export const AdminDestinations: React.FC = () => {
           }`}
         >
           <QrCode className="w-4 h-4" />
-          <span>6 Route Profiles + Fallback ({routeProfiles.length})</span>
+          <span>Destination QR Profiles ({routeProfiles.length})</span>
         </button>
 
         <button
@@ -198,7 +198,7 @@ export const AdminDestinations: React.FC = () => {
           }`}
         >
           <Boxes className="w-4 h-4" />
-          <span>Physical Bins &amp; 7-Servo Presets ({bins.length})</span>
+          <span>Canonical 4 Bins &amp; 7-Servo Presets ({bins.length})</span>
         </button>
 
         <button
@@ -263,8 +263,8 @@ export const AdminDestinations: React.FC = () => {
                   <div className="font-semibold text-zinc-800 flex items-center justify-between">
                     <span>{rp.target_bin_label || rp.target_bin_id}</span>
                     {rp.is_disposable_fallback === 1 && (
-                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-200 text-amber-900 font-bold">
-                        FALLBACK
+                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-rose-200 text-rose-900 font-bold">
+                        DISPOSAL
                       </span>
                     )}
                   </div>
@@ -327,7 +327,7 @@ export const AdminDestinations: React.FC = () => {
                     <div>
                       <h4 className="font-bold text-zinc-900 text-sm">{b.label}</h4>
                       <span className="text-[10px] text-zinc-400 font-mono">
-                        {b.is_disposable_fallback === 1 ? 'DISPOSABLE REJECT' : `BIN #${b.bin_number}`}
+                        {b.is_disposable_fallback === 1 ? 'DISPOSAL BIN #4 (NO QR)' : `DESTINATION BIN #${b.bin_number}`}
                       </span>
                     </div>
                   </div>

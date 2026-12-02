@@ -1,50 +1,41 @@
-# ParcelFlow Bin Routing Architecture & Category Rules
+# ParcelFlow Canonical 4-Bin Destination Routing Architecture
 
 **Author:** ParcelFlow Core Logistics Engine  
-**Version:** 2.0  
-**Scope:** Automated destination allocation for physical robotic sorting.
+**Version:** 3.0  
+**Scope:** Canonical 4-bin sorting architecture (`src/shared/bins.ts`).
 
 ---
 
 ## 1. Routing Model Overview
 
-In the physical ParcelFlow prototype, parcels are mechanically sorted into **4 physical destination bins** by a 4-DOF servo-actuated robotic arm.
+In the ParcelFlow automated sorting system, parcels are routed into **4 canonical physical bins**:
 
-> **Key Architectural Change (Audit Finding A6 Remediation):**  
-> Legacy versions resolved bin allocation using customer destination cities (`destinations` table). In Version 2.0, routing is **data-driven by product category** via the `bins` table. The customer's city and address remain strictly shipping label fields and do not dictate actuator kinematics.
+1. **Bin 1 — Maharashtra** (`MAHARASHTRA`, selectable at customer checkout)
+2. **Bin 2 — Pune** (`PUNE`, selectable at customer checkout)
+3. **Bin 3 — Delhi** (`DELHI`, selectable at customer checkout)
+4. **Bin 4 — Disposal** (`DISPOSAL`, non-checkout operational bin for damaged, unlabelled, or rejected parcels)
 
----
-
-## 2. Default Bin Allocation Table
-
-| Bin Number | Label | Primary Category ID | Category Name | Role | Servo Angles (Base/Shoulder/Elbow/Wrist) |
-|---|---|---|---|---|---|
-| **Bin 1** | `BIN 1` | `cat-elec` | Electronics | Sensitive / High Value | `{ "base": 60, "shoulder": 75, "elbow": 90, "wrist": 90 }` |
-| **Bin 2** | `BIN 2` | `cat-fash` | Fashion & Apparel | Soft goods / Garments | `{ "base": 90, "shoulder": 80, "elbow": 95, "wrist": 85 }` |
-| **Bin 3** | `BIN 3` | `cat-books` | Books & Media | Standard media & print | `{ "base": 120, "shoulder": 70, "elbow": 90, "wrist": 95 }` |
-| **Bin 4** | `BIN 4` | *(null)* | All other categories | **Overflow / Reject / Catch-all** (`is_overflow = 1`) | `{ "base": 150, "shoulder": 85, "elbow": 100, "wrist": 90 }` |
+> **Critical Invariants:**  
+> - Customer checkout and address creation strictly accept only `Maharashtra`, `Pune`, or `Delhi`.  
+> - QR shipping labels (`PF1.<parcelId>.<orderId>.<MAHARASHTRA|PUNE|DELHI>.<mac10>`) and Route QR cards are never generated for `Disposal`.  
+> - When scanning a parcel, the backend verifies the HMAC signature and cross-checks both `orderId` and `routeCode` against the stored order destination.  
+> - Confirmed physical boxes without a valid readable QR (or marked damaged at Packing Station) are routed to **Disposal (Bin 4)** and recorded in `disposal_events` + `audit_logs`.
 
 ---
 
-## 3. Mixed-Category Order Resolution Rule
+## 2. Canonical Bin Allocation Table
 
-An order placed on the customer storefront can contain multiple line items belonging to different product categories (e.g., 1 smartphone from Electronics + 1 t-shirt from Fashion).
-
-### Authoritative Resolution Hierarchy:
-When resolving the destination bin for a mixed-category order at label creation or scan time, the backend applies the following strict priority order:
-
-1. **Electronics (`cat-elec`):** Highest priority — requires placement in padded Bin 1 to minimize drop impact.
-2. **Fashion & Apparel (`cat-fash`):** Second priority -> Bin 2.
-3. **Books & Media (`cat-books`):** Third priority -> Bin 3.
-4. **Any other category (Accessories, Fitness, Home):** Routed to Bin 4 (`is_overflow = 1`).
-
-If an order cannot be resolved to any active bin (e.g., all bins disabled or misconfigured), it falls back to the bin marked with `is_overflow = 1`. If no overflow bin is active, the scan endpoint rejects the parcel with `REJECTED` and halts the conveyor.
+| Bin Number | Bin ID | Label | Code | Customer Selectable | Role | Default Base Angle |
+|---|---|---|---|---|---|---|
+| **Bin 1** | `bin-1` | `Maharashtra` | `MAHARASHTRA` | Yes | Regional Destination Hub | `35°` |
+| **Bin 2** | `bin-2` | `Pune` | `PUNE` | Yes | Local Metro Hub | `65°` |
+| **Bin 3** | `bin-3` | `Delhi` | `DELHI` | Yes | Northern NCR Hub | `95°` |
+| **Bin 4** | `bin-4` | `Disposal` | `DISPOSAL` | No | Reject / Unlabelled / Damaged (`is_disposable_fallback = 1`) | `155°` |
 
 ---
 
-## 4. Administrative Dynamic Reconfiguration
+## 3. Administrative Dynamic Configuration
 
-All bin properties are dynamic and persisted in SQLite:
-- Administrators can reassign category-to-bin mappings live via the **Admin Portal > Destination Bins** screen (`PUT /api/admin/bins/:binId`).
-- Administrators can test robotic arm angles using the **Test Move** button (`POST /api/admin/bins/:binId/test-move`), which validates that no parcel is in flight before releasing actuation commands.
-- Servo angles (`servo_preset_json`) are transmitted directly in hardware command payloads, meaning the ESP32 firmware never needs hardcoded degrees or flash reprogramming.
+All 4 canonical bins and 3 QR route profiles are persisted in SQLite:
+- Administrators can tune 7-servo kinematic angles via **Admin Portal > Destination Bins** (`PUT /api/admin/bins/:binId`) and trigger **Test Move** (`POST /api/admin/bins/:binId/test-move`).
+- Servo angles (`servo_preset_json`) are transmitted directly in hardware command payloads so ESP32 firmware requires no hardcoded destination degrees.

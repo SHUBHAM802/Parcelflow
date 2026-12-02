@@ -25,21 +25,21 @@ export const KPICard: React.FC<KPICardProps> = ({
   return (
     <div
       onClick={onClick}
-      className={`bg-white border border-zinc-200/80 rounded-xl p-5 shadow-xs transition-all ${
-        onClick ? 'cursor-pointer hover:border-zinc-300 hover:shadow-sm' : ''
+      className={`bg-white border border-stone-200 rounded-lg p-4 transition-colors ${
+        onClick ? 'cursor-pointer hover:border-teal-600/50 hover:bg-stone-50/50' : ''
       } ${className}`}
     >
       <div className="flex items-center justify-between gap-2">
-        <span className="text-xs font-semibold uppercase tracking-wider text-zinc-500">{label}</span>
-        {icon && <div className="p-2 rounded-lg bg-zinc-50 text-zinc-600 shrink-0">{icon}</div>}
+        <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">{label}</span>
+        {icon && <div className="p-1.5 rounded-md bg-stone-100 text-zinc-600 shrink-0">{icon}</div>}
       </div>
       <div className="mt-2 flex items-baseline gap-2">
-        <span className="text-2xl sm:text-3xl font-bold tracking-tight text-zinc-900 font-mono">
+        <span className="text-2xl font-bold tracking-tight text-zinc-900 font-mono tabular-nums">
           {value}
         </span>
       </div>
       {(delta || subtext) && (
-        <div className="mt-2.5 flex items-center gap-2 text-xs">
+        <div className="mt-1.5 flex items-center gap-2 text-xs">
           {delta && (
             <span
               className={`inline-flex items-center gap-1 font-medium px-1.5 py-0.5 rounded text-[11px] ${
@@ -55,7 +55,7 @@ export const KPICard: React.FC<KPICardProps> = ({
               {delta}
             </span>
           )}
-          {subtext && <span className="text-zinc-400 truncate">{subtext}</span>}
+          {subtext && <span className="text-zinc-500 truncate">{subtext}</span>}
         </div>
       )}
     </div>

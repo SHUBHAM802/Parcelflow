@@ -51,10 +51,10 @@ export const CustomerHome: React.FC<CustomerHomeProps> = ({
               <span>Automated Warehouse Fulfillment</span>
             </div>
             <h1 className="text-3xl sm:text-4xl lg:text-5xl font-bold tracking-tight text-white leading-tight">
-              Next-Gen Delivery Powered by Robotics
+              Next-Gen Delivery Powered by Automation
             </h1>
             <p className="text-sm sm:text-base text-zinc-300 leading-relaxed">
-              Experience lightning-fast dispatch. Orders placed on ParcelFlow flow instantly from digital checkout to automated conveyor belts and robotic sorting arms.
+              Experience lightning-fast dispatch. Orders placed on ParcelFlow flow instantly from digital checkout to automated conveyor belts and destination bin sorting.
             </p>
             <div className="pt-2 flex items-center gap-3">
               <Button
@@ -130,7 +130,7 @@ export const CustomerHome: React.FC<CustomerHomeProps> = ({
           </div>
           <div>
             <h4 className="text-sm font-semibold text-zinc-900">Automated Smart Dispatch</h4>
-            <p className="text-xs text-zinc-500 mt-0.5">Robotic arm sorts packages in under 2 seconds.</p>
+            <p className="text-xs text-zinc-500 mt-0.5">Automated sorter routes packages in under 2 seconds.</p>
           </div>
         </div>
 

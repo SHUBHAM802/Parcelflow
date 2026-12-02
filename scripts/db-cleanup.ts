@@ -74,6 +74,9 @@ async function main() {
     run('DELETE FROM packing_tasks');
     run('DELETE FROM sorting_logs');
     run('DELETE FROM scan_events');
+    run('DELETE FROM disposal_events');
+    run('DELETE FROM audit_logs');
+    run('DELETE FROM machine_status_log');
     run('DELETE FROM hardware_commands');
     run('DELETE FROM pipeline_faults');
     run('DELETE FROM invoices');

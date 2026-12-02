@@ -1,1 +1,63 @@
 @import "tailwindcss";
+
+@layer base {
+  html,
+  body {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@media print {
+  @page {
+    margin: 8mm;
+  }
+
+  body {
+    background: #ffffff !important;
+  }
+
+  /* Hide portal chrome, sidebars, headers, navigation, and modal controls */
+  header,
+  aside,
+  nav,
+  .no-print {
+    display: none !important;
+  }
+
+  body * {
+    visibility: hidden !important;
+  }
+
+  #print-sheet-content,
+  #print-sheet-content *,
+  #print-calibration-content,
+  #print-calibration-content * {
+    visibility: visible !important;
+  }
+
+  #print-sheet-content,
+  #print-calibration-content {
+    position: fixed !important;
+    inset: 0 !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 4mm !important;
+    background: #ffffff !important;
+    overflow: visible !important;
+    z-index: 9999 !important;
+  }
+}

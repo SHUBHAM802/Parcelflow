@@ -38,19 +38,22 @@ ParcelFlow follows a monolithic full-stack architecture with a single Express se
 │  └─────────────────────────────────────────┘     │
 └──────────────────────────────────────────────────┘
                         │
-                  (Future Integration)
+            (Wi-Fi HTTP + USB Webcam)
                         │
-┌───────────────────────┼──────────────────────────┐
-│              HARDWARE LAYER                       │
-│  ┌─────────┐  ┌──────────┐  ┌───────────────┐   │
-│  │  ESP32  │──│ IR Sensor│──│ Conveyor Motor│   │
-│  └────┬────┘  └──────────┘  └───────────────┘   │
-│       │                                           │
-│  ┌────┴────┐  ┌──────────────────────────┐       │
-│  │ Camera  │  │ Robotic Arm (Servos)     │       │
-│  │ OpenCV  │  │ Sorting Mechanism        │       │
-│  └─────────┘  └──────────────────────────┘       │
-└──────────────────────────────────────────────────┘
+┌───────────────────────┼───────────────────────────────────────────────────┐
+│              HARDWARE LAYER (2-ESP32, 2-IR-Sensor Cell)                   │
+│  ┌──────────────────────┐  ┌──────────────┐  ┌─────────────────────────┐ │
+│  │ ESP32 #1 (Conveyor)  │──│ IR1: GPIO 27 │  │ L298N + 12V DC Motor    │ │
+│  │ conveyor-esp32       │──│ IR2: GPIO 26 │  │ (ENA=25, IN1=32, IN2=33)│ │
+│  └──────────────────────┘  └──────────────┘  └─────────────────────────┘ │
+│  ┌──────────────────────┐  ┌───────────────────────────────────────────┐ │
+│  │ ESP32 #2 (Arm)       │──│ PCA9685 (SDA=21, SCL=22) -> 7 Servos      │ │
+│  │ arm-esp32            │  │ 4x MG996R + 3x MG90S -> Bins 1–4          │ │
+│  └──────────────────────┘  └───────────────────────────────────────────┘ │
+│  ┌─────────────────────────────────────────────────────────────────────┐ │
+│  │ Laptop USB Webcam (@zxing/browser) -> Optical QR Verification       │ │
+│  └─────────────────────────────────────────────────────────────────────┘ │
+└───────────────────────────────────────────────────────────────────────────┘
 ```
 
 ---
@@ -149,8 +152,8 @@ Signature: HMAC-SHA256(header.payload, JWT_SECRET)
 ### Password Hashing
 
 ```
-PBKDF2(password, random_16byte_salt, 10000_iterations, 64_bytes, SHA-512)
-Stored as: salt:hash
+PBKDF2(password, random_16byte_salt, 210000_iterations, 64_bytes, SHA-512)
+Stored as: iterations:salt:hash
 ```
 
 ---
@@ -202,10 +205,14 @@ The SQLite database contains the following tables:
 | `inventory` | Stock quantities and thresholds |
 | `picking_tasks` | Warehouse picking assignments |
 | `packing_tasks` | Warehouse packing records |
-| `destinations` | City-to-bin mappings for sorting |
+| `destinations` | Canonical customer delivery hubs (`Maharashtra`, `Pune`, `Delhi`) |
+| `bins` | Canonical 4 physical sorting bins (`Maharashtra`, `Pune`, `Delhi`, `Disposal`) |
+| `qr_route_profiles` | Signed QR route demonstration profiles for Bins 1–3 |
 | `sorting_logs` | Records of sorting operations |
+| `disposal_events` | Disposal (Bin 4) routing & audit records (no QR labels generated) |
+| `audit_logs` | Unified operator/system audit trail |
 | `machine_status_log` | Hardware status audit trail |
-| `alerts` | System alerts (low stock, machine faults) |
+| `alerts` | System alerts (disposal, stock thresholds, camera/hardware faults) |
 | `expenses` | Warehouse operating expenses |
 | `password_reset_tokens` | Password reset token records |
 
@@ -238,57 +245,53 @@ The SQLite database contains the following tables:
 
 ---
 
-## 8. Hardware Simulation Engine
+## 8. Physical Pipeline Architecture & Hardware Simulation Engine
 
-The hardware simulator (`src/server/hardware-simulator/index.ts`) models the physical sorting pipeline:
+The hardware simulator (`src/server/hardware-simulator/index.ts`) mirrors the physical **2-IR-sensor, dual-ESP32** sorting cell when `HARDWARE_MODE=simulator`. ParcelFlow supports dual operational modes:
+- **`HARDWARE_MODE=real`**: Real hardware pipeline driven by `conveyor-esp32` (IR1=GPIO 27 infeed, IR2=GPIO 26 pickup position + local ISR halt), `arm-esp32` (PCA9685 7-servo arm), and USB inspection webcam via `navigator.mediaDevices.getUserMedia` + `@zxing/browser`.
+- **`HARDWARE_MODE=simulator`**: Virtual robotic arm command worker (`initHardwareSimulator`) executing the exact same `getNextCommandForDevice` -> `acknowledgeCommand` -> `completeCommand` lifecycle triggered by genuine scan and IR2 events.
 
-```
-IR Sensor Trigger (1.8s)
-    ↓
-Status: DETECTED
-    ↓
-### Physical Pipeline Architecture & Real Hardware Integration
-
-ParcelFlow supports dual operational modes:
-- **`HARDWARE_MODE=real`**: Real hardware pipeline driven by microcontrollers (ESP32) and live camera feed via `navigator.mediaDevices.getUserMedia`.
-- **`HARDWARE_MODE=simulator`**: Synchronous digital twin hardware simulator with full event broadcast.
+Complete workflow:
+`Customer Order -> Operator Picking & Packing -> QR Generation -> IR Sensor 1 (GPIO 27) -> Camera QR Verification -> IR Sensor 2 (GPIO 26) -> 7-Servo Robotic Arm Pick & Place -> Destination Bin (Bins 1–3, or Disposal Bin 4)`
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor Operator as Operator (Browser)
-    participant Cam as Web Camera (ZXing)
+    participant Cam as USB Webcam (@zxing/browser)
     participant API as ParcelFlow Backend (Express)
     participant DB as SQLite (sql.js)
-    participant ESP_C as Conveyor ESP32 (IR1/IR2/Motor)
-    participant ESP_A as Arm ESP32 (4-DOF Servos)
+    participant ESP_C as Conveyor ESP32 (IR1=27, IR2=26, L298N)
+    participant ESP_A as Arm ESP32 (PCA9685 7-Servo)
     participant UI as Sockets (All Portals)
 
-    Operator->>API: POST /api/warehouse/labels (Generate PF1.<id>.<mac10>)
+    Operator->>API: POST /api/warehouse/labels/generate (PF1.<parcelId>.<orderId>.<DEST>.<mac10>)
     API->>DB: Record parcel (status: LABELED)
-    Operator->>Cam: Present parcel QR code to camera
-    Cam->>API: POST /api/operator/scan (payload, source)
-    API->>API: Verify HMAC-SHA256 signature & Category Routing
-    API->>DB: Update parcel (status: SCANNED), Create Command (status: QUEUED)
-    API->>UI: Emit parcel:scanned & state:changed (Order: SCANNED)
+    Operator->>API: POST /api/warehouse/conveyor/infeed (Order: ON_CONVEYOR)
     ESP_C->>API: POST /api/hardware/ir-event (IR1: TRIGGERED)
-    API->>ESP_C: Conveyor desired: HOLD/RUN (stop_and_scan)
-    Note over ESP_C,API: Parcel moves down conveyor belt to pick point
+    API->>DB: Correlate active parcel (Order: IR1_DETECTED)
+    API->>ESP_C: Conveyor desired: HOLD (stop_and_scan)
+    API->>UI: Emit sensor:triggered (IR1) & pipeline:state
+    Cam->>API: POST /api/warehouse/scan (payload, source)
+    API->>API: Verify HMAC-SHA256 & Canonical Destination (Bins 1–3)
+    API->>DB: Parcel -> SCANNED, Queue SORT_TO_BIN command (QUEUED)
+    API->>ESP_C: Conveyor desired: RUN
+    API->>UI: Emit scan:result & pipeline:state
+    Note over ESP_C,API: Parcel advances to robotic pickup station (IR2)
+    ESP_C->>ESP_C: Hardware ISR halts L298N motor immediately (<1ms)
     ESP_C->>API: POST /api/hardware/ir-event (IR2: TRIGGERED at pick point)
-    API->>DB: FIFO Match to oldest SCANNED parcel -> status: AT_PICK_POINT
-    API->>DB: Release Hardware Command -> status: RELEASED
+    API->>DB: FIFO Match SCANNED parcel -> AT_PICK_POINT, Release Command -> RELEASED
     API->>ESP_C: Conveyor desired: HOLD
-    API->>UI: Emit sensor:triggered (IR2) & parcel:at_pick_point
+    API->>UI: Emit sensor:triggered (IR2), parcel:at_pick_point & pipeline:state
     ESP_A->>API: GET /api/hardware/commands/next?deviceId=arm-esp32
-    API->>ESP_A: Return SORT_TO_BIN command (angles, bin number)
+    API->>ESP_A: Return SORT_TO_BIN command (7-joint servoPreset, bin 1–4)
     ESP_A->>API: POST /api/hardware/commands/:id/ack
-    API->>DB: Update parcel status -> SORTING
-    API->>UI: Emit parcel:sorting & robot:action
-    Note over ESP_A: Robotic arm actuates servos (PICK -> MOVE -> PLACE)
+    API->>DB: Update parcel & order status -> SORTING
+    Note over ESP_A: PCA9685 7-servo arm executes pick-and-place trajectory
     ESP_A->>API: POST /api/hardware/commands/:id/complete (durationMs, result: OK)
-    API->>DB: Update parcel & order status -> SORTED, increment bin parcel_count
+    API->>DB: Update parcel & order status -> SORTED/DISPOSED, increment bin parcel_count
     API->>ESP_C: Resume conveyor: RUN
-    API->>UI: Emit parcel:sorted & state:changed (Order: SORTED)
+    API->>UI: Emit sorting:completed & order:status_changed
 ```
 
 ---
@@ -296,20 +299,25 @@ sequenceDiagram
 ## 9. Order State Machine
 
 ```
-PLACED → CONFIRMED → PICKING → PICKED → PACKING → PACKED
-                                                      ↓
-                                                ON_CONVEYOR
-                                                      ↓
-                                                   SCANNED   (Optical QR Code verified)
-                                                      ↓
-                                                  DETECTED   (IR2 pick point break-beam)
-                                                      ↓
-                                                   SORTING   (Robotic arm picking & placing)
-                                                      ↓
-                                                   SORTED    (Placed into category destination bin)
-                                                      ↓
-                                                DISPATCHED → DELIVERED
+PLACED / ORDER_PLACED → CONFIRMED → PICKING → PICKED → PACKING → PACKED
+                                                                   ↓
+                                                             ON_CONVEYOR
+                                                                   ↓
+                                                             IR1_DETECTED  (IR1 GPIO 27 infeed checkpoint)
+                                                                   ↓
+                                                         ROUTE_IDENTIFIED
+                                                                   ↓
+                                                                SCANNED    (USB Camera @zxing/browser QR verified)
+                                                                   ↓
+                                                               DETECTED    (IR2 GPIO 26 robotic pick point)
+                                                                   ↓
+                                                                SORTING    (7-servo PCA9685 arm picking & placing)
+                                                                   ↓
+                                                                SORTED     (Placed into canonical destination bin 1–3)
+                                                                   ↓
+                                                             DISPATCHED → DELIVERED
 
+PACKING / ON_CONVEYOR / IR1_DETECTED / SCANNED / SORTING → DISPOSED (Bin 4: unlabelled, damaged, or rejected)
 Any* → CANCELLED
 DELIVERED → RETURN_REQUESTED → RETURN_APPROVED / RETURN_REJECTED
 ```
@@ -336,7 +344,7 @@ All endpoints are hosted under `/api/`:
 | `/api/warehouse/*` | Queue, picking, packing, conveyor, alerts | `requireStaff` |
 | `/api/inventory/*` | Stock & rack location management | `requireStaff` |
 | `/api/analytics/*` | Dashboard analytics (excludes demo orders from revenue) | `requireAdmin` |
-| `/api/admin/*` | User management & 4-DOF servo bin configuration | `requireAdmin` |
+| `/api/admin/*` | User management & 7-servo PCA9685 bin configuration | `requireAdmin` |
 
 ---
 

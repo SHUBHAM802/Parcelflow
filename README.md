@@ -25,7 +25,7 @@ ParcelFlow provides three dedicated role-based portals connected to a single rea
 - **Executive Analytics:** Live KPIs including total revenue, order count, active inventory units, low-stock warnings, and hourly throughput.
 - **Revenue & Growth Ledger:** Daily revenue breakdowns and transaction ledgers.
 - **Inventory Management:** Low-stock threshold monitoring, real-time stock adjustments, and product CRUD.
-- **Destination & Bin Management:** City-to-bin destination mapping (Pune, Delhi, Mumbai, Bengaluru, Other).
+- **Destination & Bin Management:** Canonical 4-bin physical routing (`Maharashtra` Bin 1, `Pune` Bin 2, `Delhi` Bin 3, and `Disposal` Bin 4 for unlabelled or rejected parcels).
 - **Staff & Operations:** Staff account management and warehouse operating expense tracking.
 
 ---
@@ -52,15 +52,21 @@ npm install
 ```
 
 ### 2. Environment Configuration
-Copy `.env.example` to `.env`:
+Copy `.env.example` to `.env` and populate secrets generated locally (never commit `.env` or real credentials):
 ```bash
 cp .env.example .env
 ```
-Default configuration values:
+Generate strong 32+ character secrets for `JWT_SECRET`, `LABEL_SECRET`, and `DEVICE_TOKEN`:
+```bash
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+```
+Required template variables (see [.env.example](.env.example)):
 ```env
 PORT=3000
 NODE_ENV=development
-JWT_SECRET=parcelflow-industrial-jwt-secret-2026
+JWT_SECRET=replace_with_secure_jwt_secret_at_least_32_chars
+LABEL_SECRET=replace_with_secure_label_secret_at_least_32_chars
+DEVICE_TOKEN=replace_with_secure_device_token_at_least_32_chars
 DATABASE_PATH=parcelflow.sqlite
 ```
 
@@ -112,14 +118,11 @@ ParcelFlow integrates physical warehouse automation with dual ESP32 microcontrol
    - **ESP32 #1 Conveyor Controller (`firmware/ConveyorESP32/`):** Controls L298N motor driver (ENA=25, IN1=32, IN2=33) with 12V DC motor and LM2596 buck converter (5V logic). Reads IR1 (GPIO 27) at camera inspection zone and IR2 (GPIO 26) at pick point. Features **instant local hardware interrupt halt** on IR2 without network latency.
    - **ESP32 #2 7-Servo Robotic Arm (`firmware/RoboticArmESP32/`):** Interfaces with PCA9685 16-channel 12-bit PWM driver over I2C (SDA=21, SCL=22) at 50Hz. Drives 4x MG996R high-torque servos (Base, Shoulder, Elbow, Wrist Pitch) and 3x MG90S micro servos (Wrist Roll, Gripper, Aux). Employs multi-waypoint cosine-smoothed trajectory kinematics and separate high-current servo power supply.
 
-2. **6 Destination Route Profiles + Disposable Fallback Reject:**
-   - **Delhi Capital Hub (`DEL`):** Target Bin 1 (`bin-1`)
-   - **Maharashtra Regional Gateway (`MH`):** Target Bin 2 (`bin-2`)
-   - **Pune Metro Express (`PN`):** Target Bin 3 (`bin-3`)
-   - **North / Central Express (`HUB4`):** Target Bin 4 (`bin-4`)
-   - **South Express Gateway (`HUB5`):** Target Bin 5 (`bin-5`)
-   - **East Coast Terminal (`HUB6`):** Target Bin 6 (`bin-6`)
-   - **Disposable Fallback Reject (`FALLBACK`):** Target Bin 7 (`bin-7`) — automatic safety catch-all for damaged, foreign, or unregistered barcodes.
+2. **4 Canonical Sorting Bins (3 Destinations + Disposal Reject):**
+   - **Maharashtra (`MAHARASHTRA` / `MH`):** Target Bin 1 (`bin-1`)
+   - **Pune (`PUNE` / `PN`):** Target Bin 2 (`bin-2`)
+   - **Delhi (`DELHI` / `DEL`):** Target Bin 3 (`bin-3`)
+   - **Disposal (`DISPOSAL`):** Target Bin 4 (`bin-4`) — automatic safety catch-all for damaged, foreign, unlabelled, or rejected parcels (never receives printed customer QR labels).
 
 3. **Cryptographic QR Demonstration Cards:**
    - Pre-printed route demonstration cards (`PF1.ROUTE.<CODE>.<MAC10>`) and parcel labels with HMAC-SHA256 verification.

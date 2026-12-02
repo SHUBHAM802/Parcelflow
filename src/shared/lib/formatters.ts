@@ -51,23 +51,29 @@ export function getStatusTheme(status: string): { bg: string; text: string; bord
     case 'PICKING':
     case 'PACKING':
     case 'SORTING':
+    case 'IR1_DETECTED':
+    case 'SCANNING':
+    case 'ROUTE_IDENTIFIED':
+    case 'SCANNED':
     case 'DETECTED':
+    case 'AT_PICK_POINT':
     case 'ON_CONVEYOR':
-      return { bg: 'bg-blue-50', text: 'text-blue-700', border: 'border-blue-200', label: status.replace('_', ' ') };
+      return { bg: 'bg-blue-50', text: 'text-blue-700', border: 'border-blue-200', label: status.replace(/_/g, ' ') };
     case 'PICKED':
     case 'PACKED':
     case 'DISPATCHED':
-      return { bg: 'bg-teal-50', text: 'text-teal-700', border: 'border-teal-200', label: status.replace('_', ' ') };
+      return { bg: 'bg-teal-50', text: 'text-teal-700', border: 'border-teal-200', label: status.replace(/_/g, ' ') };
     case 'PLACED':
     case 'PENDING':
     case 'RETURN_REQUESTED':
-      return { bg: 'bg-amber-50', text: 'text-amber-700', border: 'border-amber-200', label: status.replace('_', ' ') };
+      return { bg: 'bg-amber-50', text: 'text-amber-700', border: 'border-amber-200', label: status.replace(/_/g, ' ') };
+    case 'DISPOSED':
     case 'CANCELLED':
     case 'FAILED':
     case 'PAYMENT_FAILED':
     case 'CRITICAL':
     case 'RETURN_REJECTED':
-      return { bg: 'bg-red-50', text: 'text-red-700', border: 'border-red-200', label: status.replace('_', ' ') };
+      return { bg: 'bg-red-50', text: 'text-red-700', border: 'border-red-200', label: status.replace(/_/g, ' ') };
     default:
       return { bg: 'bg-zinc-100', text: 'text-zinc-700', border: 'border-zinc-200', label: status };
   }

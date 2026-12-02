@@ -1,6 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { Order, OrderItem } from '../../../types';
 import { apiFetch } from '../../../shared/lib/api';
+import { getSocket } from '../../../shared/lib/socket';
 import { Button } from '../../../shared/components/Button';
 import { EmptyState } from '../../../shared/components/EmptyState';
 import { useToast } from '../../../shared/store/toastContext';
@@ -19,7 +20,7 @@ export const OperatorPicking: React.FC<OperatorPickingProps> = ({
   const [activeTasks, setActiveTasks] = useState<{ order: Order; items: OrderItem[] }[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
-  const fetchTasks = async () => {
+  const fetchTasks = useCallback(async () => {
     setIsLoading(true);
     try {
       const queue = await apiFetch<any>('/warehouse/queue');
@@ -42,11 +43,21 @@ export const OperatorPicking: React.FC<OperatorPickingProps> = ({
     } finally {
       setIsLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
     fetchTasks();
-  }, [selectedOrderId]);
+    const socket = getSocket();
+    const refresh = () => fetchTasks();
+    socket.on('order:created', refresh);
+    socket.on('order:status:changed', refresh);
+    socket.on('warehouse:queue_updated', refresh);
+    return () => {
+      socket.off('order:created', refresh);
+      socket.off('order:status:changed', refresh);
+      socket.off('warehouse:queue_updated', refresh);
+    };
+  }, [selectedOrderId, fetchTasks]);
 
   const handleStartPicking = async (orderId: string) => {
     try {
@@ -161,6 +172,7 @@ export const OperatorPicking: React.FC<OperatorPickingProps> = ({
                       </h4>
 
                       <div className="flex items-center gap-4 text-xs text-zinc-600">
+                        {item.sku && <span className="font-mono text-zinc-700">SKU: {item.sku}</span>}
                         <span>Quantity Needed: <strong className="text-zinc-900 text-sm font-mono">{item.quantity}</strong></span>
                         <span>Weight: {item.weight_grams ? `${item.weight_grams}g` : '350g'}</span>
                       </div>

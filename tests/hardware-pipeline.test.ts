@@ -101,7 +101,7 @@ describe('Hardware API, IR Detection & Robotic Arm Pipeline', () => {
       // 1. Order placed and infeed to ON_CONVEYOR
       run(`
         INSERT INTO orders (id, customer_id, total_amount, subtotal, gst_amount, status, payment_status, destination_city, created_at, updated_at)
-        VALUES (?, 'usr-cust-demo', 999, 800, 199, 'ON_CONVEYOR', 'PAID', 'Mumbai', ?, ?)
+        VALUES (?, 'usr-cust-demo', 999, 800, 199, 'ON_CONVEYOR', 'PAID', 'Maharashtra', ?, ?)
       `, [orderId, now, now]);
 
       const prod = queryOne<{ id: string }>("SELECT id FROM products LIMIT 1");
@@ -178,7 +178,7 @@ describe('Hardware API, IR Detection & Robotic Arm Pipeline', () => {
       // 1. Place order on conveyor
       run(`
         INSERT INTO orders (id, customer_id, total_amount, subtotal, gst_amount, status, payment_status, destination_city, created_at, updated_at)
-        VALUES (?, 'usr-cust-demo', 1999, 1600, 399, 'ON_CONVEYOR', 'PAID', 'Mumbai', ?, ?)
+        VALUES (?, 'usr-cust-demo', 1999, 1600, 399, 'ON_CONVEYOR', 'PAID', 'Maharashtra', ?, ?)
       `, [orderId, now, now]);
 
       const prod = queryOne<{ id: string }>("SELECT id FROM products LIMIT 1");
@@ -416,8 +416,12 @@ describe('Hardware API, IR Detection & Robotic Arm Pipeline', () => {
     it('heartbeat timeout generates DEVICE_OFFLINE fault and sets conveyor to HOLD when mode is real', () => {
       const cfg = getConfig();
       const prevMode = cfg.HARDWARE_MODE;
+      const prevState = getDesiredConveyorState().state;
       try {
         (cfg as any).HARDWARE_MODE = 'real';
+        run("DELETE FROM pipeline_faults WHERE type = 'DEVICE_OFFLINE' AND detail LIKE '%arm-esp32-offline-test%'");
+        run("DELETE FROM device_heartbeats WHERE device_id = 'arm-esp32-offline-test'");
+        run("DELETE FROM alerts WHERE type = 'HARDWARE_ERROR' AND message LIKE '%arm-esp32-offline-test%'");
         setDesiredConveyor('RUN', 'Reset for heartbeat test');
 
         // Insert an expired heartbeat
@@ -438,6 +442,10 @@ describe('Hardware API, IR Detection & Robotic Arm Pipeline', () => {
         expect(getDesiredConveyorState().state).toBe('HOLD');
       } finally {
         (cfg as any).HARDWARE_MODE = prevMode;
+        run("DELETE FROM device_heartbeats WHERE device_id = 'arm-esp32-offline-test'");
+        run("DELETE FROM pipeline_faults WHERE type = 'DEVICE_OFFLINE' AND detail LIKE '%arm-esp32-offline-test%'");
+        run("DELETE FROM alerts WHERE type = 'HARDWARE_ERROR' AND message LIKE '%arm-esp32-offline-test%'");
+        setDesiredConveyor(prevState, 'Restore after heartbeat test');
       }
     });
   });

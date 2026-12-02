@@ -69,10 +69,10 @@ export const CustomerOrders: React.FC<CustomerOrdersProps> = ({
   const filteredOrders = orders.filter(order => {
     if (activeTab === 'all') return true;
     if (activeTab === 'in_progress') {
-      return ['PLACED', 'CONFIRMED', 'PICKING', 'PICKED', 'PACKING', 'PACKED', 'ON_CONVEYOR', 'DETECTED', 'SORTING', 'SORTED', 'DISPATCHED'].includes(order.status);
+      return ['PLACED', 'CONFIRMED', 'PICKING', 'PICKED', 'PACKING', 'PACKED', 'ON_CONVEYOR', 'IR1_DETECTED', 'SCANNING', 'ROUTE_IDENTIFIED', 'SCANNED', 'DETECTED', 'AT_PICK_POINT', 'SORTING', 'SORTED', 'DISPATCHED'].includes(order.status);
     }
     if (activeTab === 'delivered') return order.status === 'DELIVERED';
-    if (activeTab === 'cancelled') return order.status === 'CANCELLED';
+    if (activeTab === 'cancelled') return order.status === 'CANCELLED' || order.status === 'DISPOSED';
     if (activeTab === 'returns') return order.status.startsWith('RETURN_');
     return true;
   });
@@ -82,10 +82,10 @@ export const CustomerOrders: React.FC<CustomerOrdersProps> = ({
     {
       id: 'in_progress',
       label: 'In Progress',
-      count: orders.filter(o => ['PLACED', 'CONFIRMED', 'PICKING', 'PICKED', 'PACKING', 'PACKED', 'ON_CONVEYOR', 'DETECTED', 'SORTING', 'SORTED', 'DISPATCHED'].includes(o.status)).length
+      count: orders.filter(o => ['PLACED', 'CONFIRMED', 'PICKING', 'PICKED', 'PACKING', 'PACKED', 'ON_CONVEYOR', 'IR1_DETECTED', 'SCANNING', 'ROUTE_IDENTIFIED', 'SCANNED', 'DETECTED', 'AT_PICK_POINT', 'SORTING', 'SORTED', 'DISPATCHED'].includes(o.status)).length
     },
     { id: 'delivered', label: 'Delivered', count: orders.filter(o => o.status === 'DELIVERED').length },
-    { id: 'cancelled', label: 'Cancelled', count: orders.filter(o => o.status === 'CANCELLED').length },
+    { id: 'cancelled', label: 'Cancelled', count: orders.filter(o => o.status === 'CANCELLED' || o.status === 'DISPOSED').length },
     { id: 'returns', label: 'Returns', count: orders.filter(o => o.status.startsWith('RETURN_')).length }
   ];
 

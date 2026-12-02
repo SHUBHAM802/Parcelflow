@@ -357,30 +357,35 @@ describe('Security & Authentication Tests', () => {
       const storedLegacy = `${salt}:${legacyHash}`;
       const email = 'legacy.user@parcelflow.com';
       const userId = `usr-legacy-${Date.now()}`;
+      run('DELETE FROM users WHERE email = ?', [email]);
 
       run(`INSERT INTO users (id, name, email, role, phone, password_hash, created_at)
            VALUES (?, 'Legacy User', ?, 'customer', '9876543210', ?, '2026-01-01')`,
         [userId, email, storedLegacy]
       );
 
-      // Verify that verifyPassword marks it as needsRehash
-      const check = verifyPassword(password, storedLegacy);
-      expect(check.valid).toBe(true);
-      expect(check.needsRehash).toBe(true);
+      try {
+        // Verify that verifyPassword marks it as needsRehash
+        const check = verifyPassword(password, storedLegacy);
+        expect(check.valid).toBe(true);
+        expect(check.needsRehash).toBe(true);
 
-      // Log in via HTTP endpoint
-      const res = await request(app)
-        .post('/api/auth/login')
-        .send({ email, password });
+        // Log in via HTTP endpoint
+        const res = await request(app)
+          .post('/api/auth/login')
+          .send({ email, password });
 
-      expect(res.status).toBe(200);
-      expect(res.body.token).toBeDefined();
+        expect(res.status).toBe(200);
+        expect(res.body.token).toBeDefined();
 
-      // Check DB: password_hash must now be the modern 210,000 iteration format
-      const updatedUser = queryOne<{ password_hash: string }>(
-        "SELECT password_hash FROM users WHERE id = ?", [userId]
-      );
-      expect(updatedUser?.password_hash).toMatch(/^210000:[a-f0-9]+:[a-f0-9]+$/);
+        // Check DB: password_hash must now be the modern 210,000 iteration format
+        const updatedUser = queryOne<{ password_hash: string }>(
+          "SELECT password_hash FROM users WHERE id = ?", [userId]
+        );
+        expect(updatedUser?.password_hash).toMatch(/^210000:[a-f0-9]+:[a-f0-9]+$/);
+      } finally {
+        run('DELETE FROM users WHERE id = ?', [userId]);
+      }
     });
   });
 

@@ -1,297 +1,598 @@
-import React from 'react';
-import { MachineState, WarehouseQueue, Order } from '../../../types';
-import { KPICard } from '../../../shared/components/KPICard';
+import React, { useState, useEffect, useCallback } from 'react';
+import { MachineState, OperatorDashboardSummary, ParcelProgressReport, WarehouseQueue } from '../../../types';
+import { PipelineSnapshot } from '../../../shared/events';
+import { CANONICAL_BINS, getCanonicalBinByCode } from '../../../shared/bins';
+import { apiFetch } from '../../../shared/lib/api';
+import { getSocket } from '../../../shared/lib/socket';
 import { Button } from '../../../shared/components/Button';
 import { StatusPill } from '../../../shared/components/StatusPill';
-import { formatINR } from '../../../shared/lib/formatters';
+import { LiveParcelChecklist } from '../components/LiveParcelChecklist';
+import { formatDateTime } from '../../../shared/lib/formatters';
 import {
-  ListOrdered,
+  PackageCheck,
   ScanLine,
-  Boxes,
   Cpu,
-  Truck,
+  Radio,
+  Camera,
+  Gauge,
+  RefreshCw,
   ArrowRight,
-  Activity,
-  Video,
-  Play,
-  RotateCcw
+  Clock
 } from 'lucide-react';
 
 interface OperatorDashboardProps {
-  queue: WarehouseQueue;
-  machineState: MachineState;
-  onNavigate: (tab: string) => void;
-  onSendToConveyor: (orderId: string) => void;
+  queue?: WarehouseQueue;
+  machineState?: MachineState;
+  pipelineSnapshot?: PipelineSnapshot | null;
+  onNavigate: (tab: string, orderId?: string) => void;
+  onSendToConveyor?: (orderId: string) => void;
 }
 
 export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
-  queue,
-  machineState,
-  onNavigate,
-  onSendToConveyor
+  pipelineSnapshot: propSnapshot,
+  onNavigate
 }) => {
-  const readyOrders = queue.ready || [];
-  const conveyorOrders = queue.conveyor || [];
+  const [summary, setSummary] = useState<OperatorDashboardSummary | null>(null);
+  const [snapshot, setSnapshot] = useState<PipelineSnapshot | null>(propSnapshot || null);
+  const [progress, setProgress] = useState<ParcelProgressReport | null>(null);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (propSnapshot) setSnapshot(propSnapshot);
+  }, [propSnapshot]);
+
+  const fetchDashboardData = useCallback(async () => {
+    try {
+      const [sumData, snapData, progData] = await Promise.all([
+        apiFetch<OperatorDashboardSummary>('/operator/dashboard-summary'),
+        propSnapshot
+          ? Promise.resolve(propSnapshot)
+          : apiFetch<PipelineSnapshot>('/operator/pipeline/state').catch(() => null),
+        apiFetch<ParcelProgressReport>('/operator/pipeline/progress').catch(() => null)
+      ]);
+      setSummary(sumData);
+      if (snapData) setSnapshot(snapData);
+      if (progData && Array.isArray(progData.steps)) setProgress(progData);
+      setError(null);
+    } catch (err: any) {
+      setError(err.message || 'Failed to load warehouse summary');
+    } finally {
+      setLoading(false);
+    }
+  }, [propSnapshot]);
+
+  useEffect(() => {
+    fetchDashboardData();
+    const socket = getSocket();
+
+    const refresh = () => {
+      fetchDashboardData();
+    };
+
+    const handlePipelineState = (snap: PipelineSnapshot) => {
+      if (snap?.devices) setSnapshot(snap);
+      fetchDashboardData();
+    };
+
+    socket.on('order:created', refresh);
+    socket.on('order:status:changed', refresh);
+    socket.on('order:status_changed', refresh);
+    socket.on('warehouse:queue_updated', refresh);
+    socket.on('parcel:label_created', refresh);
+    socket.on('scan:result', refresh);
+    socket.on('sensor:triggered', refresh);
+    socket.on('command:updated', refresh);
+    socket.on('sorting:completed', refresh);
+    socket.on('disposal:recorded', refresh);
+    socket.on('device:heartbeat', refresh);
+    socket.on('pipeline:state', handlePipelineState);
+
+    return () => {
+      socket.off('order:created', refresh);
+      socket.off('order:status:changed', refresh);
+      socket.off('order:status_changed', refresh);
+      socket.off('warehouse:queue_updated', refresh);
+      socket.off('parcel:label_created', refresh);
+      socket.off('scan:result', refresh);
+      socket.off('sensor:triggered', refresh);
+      socket.off('command:updated', refresh);
+      socket.off('sorting:completed', refresh);
+      socket.off('disposal:recorded', refresh);
+      socket.off('device:heartbeat', refresh);
+      socket.off('pipeline:state', handlePipelineState);
+    };
+  }, [fetchDashboardData]);
+
+  // Measured hardware telemetry (shared truth with OperatorHeader & Conveyor)
+  const conveyorDev = snapshot?.devices?.find(d => d.device_id === 'conveyor-esp32');
+  const armDev = snapshot?.devices?.find(d => d.device_id === 'arm-esp32');
+  const isSim = snapshot?.mode === 'simulator';
+  const isEmergency =
+    snapshot?.conveyor?.desiredState === 'STOP' &&
+    snapshot?.activeFaults?.some(f => f.type === 'ESTOP');
+
+  const getEspDisplay = (dev?: typeof conveyorDev) => {
+    if (!snapshot) return { text: 'Connecting', tone: 'text-zinc-600 bg-stone-100 border-stone-200' };
+    if (dev?.has_heartbeat) return { text: 'Connected', tone: 'text-emerald-800 bg-emerald-50 border-emerald-200' };
+    if (isSim) return { text: 'Simulator', tone: 'text-amber-800 bg-amber-50 border-amber-200' };
+    return { text: 'Offline', tone: 'text-red-800 bg-red-50 border-red-200' };
+  };
+
+  const conveyorEsp = getEspDisplay(conveyorDev);
+  const armEsp = getEspDisplay(armDev);
+
+  const camStatus = snapshot?.camera?.status || 'UNKNOWN';
+  const cameraDisplay =
+    camStatus === 'ACTIVE'
+      ? { text: 'Active', tone: 'text-emerald-800 bg-emerald-50 border-emerald-200' }
+      : camStatus === 'READY'
+      ? { text: 'Ready', tone: 'text-teal-800 bg-teal-50 border-teal-200' }
+      : camStatus === 'DISCONNECTED'
+      ? { text: 'Not Connected', tone: 'text-red-800 bg-red-50 border-red-200' }
+      : camStatus === 'ERROR'
+      ? { text: 'Error', tone: 'text-red-800 bg-red-50 border-red-200' }
+      : { text: 'Checking', tone: 'text-zinc-600 bg-stone-100 border-stone-200' };
+
+  const irKnown = Boolean(snapshot?.irSensors?.known);
+  const irActive = snapshot?.irSensors?.ir1 === 'ACTIVE' || snapshot?.irSensors?.ir2 === 'ACTIVE';
+  const irDisplay =
+    !snapshot || !irKnown
+      ? { text: 'Unknown', tone: 'text-zinc-600 bg-stone-100 border-stone-200' }
+      : irActive
+      ? {
+          text: snapshot?.irSensors?.ir2 === 'ACTIVE' ? 'Pick Point Active' : 'Scan Zone Active',
+          tone: 'text-amber-800 bg-amber-50 border-amber-200'
+        }
+      : { text: 'Clear', tone: 'text-emerald-800 bg-emerald-50 border-emerald-200' };
+
+  const beltDesired = snapshot?.conveyor?.desiredState;
+  const beltDisplay = !snapshot
+    ? { text: 'Unknown', tone: 'text-zinc-600 bg-stone-100 border-stone-200' }
+    : isEmergency
+    ? { text: 'E-STOP Halted', tone: 'text-red-800 bg-red-50 border-red-300' }
+    : beltDesired === 'RUN'
+    ? { text: `Running (${snapshot.conveyor.speedPct}%)`, tone: 'text-emerald-800 bg-emerald-50 border-emerald-200' }
+    : beltDesired === 'HOLD'
+    ? { text: 'On Hold', tone: 'text-amber-800 bg-amber-50 border-amber-200' }
+    : { text: 'Stopped', tone: 'text-zinc-700 bg-stone-100 border-stone-300' };
+
+  const labelsPending = summary?.labelsPendingCount ?? 0;
+  const labelsPrintedReady = summary?.labelsPrintedReadyCount ?? 0;
+  const labelsBlocked = summary?.labelsBlockedCount ?? 0;
+  const labelsEligible = summary?.labelsEligibleTotal ?? labelsPending + labelsPrintedReady;
 
   return (
-    <div className="space-y-8 pb-16">
-      {/* Title & Actions */}
-      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 pb-4 border-b border-zinc-200/80">
+    <div className="space-y-6 pb-8">
+      {/* 1. Page Title & Primary Station Actions */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-stone-300/70">
         <div>
-          <h1 className="text-2xl font-bold text-zinc-900 tracking-tight">Warehouse Floor Dashboard</h1>
-          <p className="text-xs text-zinc-500 mt-1">
-            Real-time fulfillment metrics, automated conveyor flow, and robotic sorting operations.
+          <h1 className="text-xl font-semibold text-zinc-900 tracking-tight">
+            Operations Command Center
+          </h1>
+          <p className="text-xs text-zinc-600 mt-1">
+            Hardware interlock status, packing throughput, label eligibility, and live bin sorting.
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2 flex-wrap">
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={fetchDashboardData}
+            icon={<RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />}
+          >
+            Refresh
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => onNavigate('packing')}
+            icon={<PackageCheck className="w-3.5 h-3.5" />}
+          >
+            Packing Table
+          </Button>
           <Button
             variant="teal"
             size="sm"
             onClick={() => onNavigate('conveyor')}
-            icon={<Cpu className="w-3.5 h-3.5" />}
+            icon={<ScanLine className="w-3.5 h-3.5" />}
           >
-            Launch Conveyor Monitor
+            Conveyor &amp; Camera
           </Button>
         </div>
       </div>
 
-      {/* KPI Row */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
-        <KPICard
-          label="New Orders"
-          value={queue.newOrders.length}
-          subtext="Awaiting pick list"
-          icon={<ListOrdered className="w-4 h-4 text-blue-600" />}
-          onClick={() => onNavigate('queue')}
-        />
-        <KPICard
-          label="In Picking"
-          value={queue.picking.length}
-          subtext="At rack shelves"
-          icon={<ScanLine className="w-4 h-4 text-amber-600" />}
-          onClick={() => onNavigate('picking')}
-        />
-        <KPICard
-          label="At Packing Bay"
-          value={queue.packing.length}
-          subtext="Barcoding &amp; weighing"
-          icon={<Boxes className="w-4 h-4 text-purple-600" />}
-          onClick={() => onNavigate('packing')}
-        />
-        <KPICard
-          label="Ready for Conveyor"
-          value={queue.ready.length}
-          subtext="Cartons queued"
-          icon={<Cpu className="w-4 h-4 text-teal-600" />}
-          onClick={() => onNavigate('conveyor')}
-        />
-        <KPICard
-          label="Dispatched Today"
-          value={queue.dispatched.length}
-          subtext="Sorted &amp; staged"
-          icon={<Truck className="w-4 h-4 text-emerald-600" />}
-          onClick={() => onNavigate('queue')}
-        />
-      </div>
-
-      {/* Centerpiece: Active Conveyor & Robotic Arm Animated Track */}
-      <div className="bg-zinc-950 text-white border border-zinc-800 rounded-2xl p-6 shadow-md space-y-5">
-        <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-zinc-800">
-          <div className="flex items-center gap-3">
-            <div className="p-2 rounded-lg bg-teal-950 text-teal-400 border border-teal-800">
-              <Activity className="w-5 h-5 animate-pulse" />
-            </div>
-            <div>
-              <h3 className="text-base font-bold text-zinc-100 flex items-center gap-2">
-                <span>Active Conveyor Automation</span>
-                <span className="text-[10px] bg-emerald-950 text-emerald-400 border border-emerald-800 px-2 py-0.5 rounded font-mono">
-                  {machineState.conveyor}
-                </span>
-              </h3>
-              <p className="text-xs text-zinc-400">
-                Continuous motor speed: <span className="font-mono text-teal-300 font-semibold">{machineState.motorRpm} RPM</span> &bull; Status: {machineState.activeOrderId ? `Processing ${machineState.activeOrderId}` : 'Awaiting Next Parcel'}
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <Button
-              variant="teal"
-              size="sm"
-              onClick={() => onNavigate('conveyor')}
-              icon={<Video className="w-3.5 h-3.5" />}
-            >
-              Open Live Camera View
-            </Button>
-          </div>
+      {/* 2. Hardware & Sensor Telemetry Bar */}
+      <section className="bg-white border border-stone-200 rounded-lg overflow-hidden">
+        <div className="px-4 py-2.5 bg-stone-50 border-b border-stone-200 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-600">
+            Hardware &amp; Sensor Telemetry
+          </span>
+          <span className="text-[11px] font-mono text-zinc-500">
+            {snapshot ? (isSim ? 'MODE: SIMULATOR' : 'MODE: LIVE HARDWARE') : 'CONNECTING...'}
+          </span>
         </div>
 
-        {/* Animated SVG Conveyor Simulation Visualizer */}
-        <div className="relative bg-zinc-900/90 rounded-xl p-6 border border-zinc-800 overflow-hidden">
-          <div className="flex items-center justify-between text-xs text-zinc-400 mb-2">
-            <span>Infeed (Packing Bay)</span>
-            <span>Infrared Laser Scanner</span>
-            <span>Robotic 4-Axis Arm Sorter</span>
-            <span>Destination Hub Bins</span>
-          </div>
-
-          {/* Belt Track */}
-          <div className="relative h-20 bg-zinc-950 rounded-xl border border-zinc-800 flex items-center px-4 overflow-hidden">
-            {/* Roller lines pattern */}
-            <div className="absolute inset-0 bg-[repeating-linear-gradient(90deg,transparent,transparent_20px,rgba(255,255,255,0.05)_20px,rgba(255,255,255,0.05)_22px)] animate-pulse" />
-
-            {/* Sensor beam */}
-            <div className="absolute left-[38%] top-0 bottom-0 w-1 bg-red-500/60 shadow-[0_0_10px_rgba(239,68,68,0.8)] z-10 flex flex-col justify-between items-center py-1">
-              <span className="text-[8px] bg-red-950 text-red-400 font-mono px-1 rounded -translate-y-2">IR SENSOR</span>
-            </div>
-
-            {/* Robot arm position marker */}
-            <div className="absolute left-[65%] top-1 bottom-1 w-20 bg-teal-950/60 border border-teal-700/60 rounded flex flex-col items-center justify-center text-[9px] font-mono text-teal-300 z-10">
-              <Cpu className="w-4 h-4 text-teal-400 mb-0.5" />
-              <span>ROBOT {machineState.robot}</span>
-            </div>
-
-            {/* Simulated moving parcel */}
-            {machineState.activeOrderId ? (
-              <div
-                className="absolute z-20 top-3 h-14 w-28 bg-amber-500 text-zinc-950 rounded-lg shadow-lg flex flex-col items-center justify-center p-1.5 transition-all duration-1000 animate-bounce"
-                style={{
-                  left: machineState.robot === 'BUSY' ? '65%' : machineState.sensor === 'ACTIVE' ? '38%' : '15%'
-                }}
-              >
-                <span className="font-mono font-black text-[10px] truncate w-full text-center">
-                  {machineState.activeOrderId}
-                </span>
-                <span className="text-[9px] font-bold bg-black/20 px-1.5 py-0.2 rounded mt-0.5">
-                  {machineState.activeOrderCity || 'SORTING'}
-                </span>
-              </div>
-            ) : (
-              <div className="w-full text-center text-xs text-zinc-500 font-mono">
-                [ CONVEYOR BELT IDLE &bull; READY FOR INFEED ]
-              </div>
-            )}
-          </div>
-
-          <div className="mt-4 flex items-center justify-between text-xs">
-            <div className="flex items-center gap-2">
-              <span className="text-zinc-500">Currently Sorting:</span>
-              <span className="font-mono text-zinc-200 font-bold">
-                {machineState.activeOrderId || 'None'}
-              </span>
-              {machineState.activeOrderCity && (
-                <span className="text-teal-400 font-semibold bg-teal-950 px-2 py-0.5 rounded border border-teal-800">
-                  Dest: {machineState.activeOrderCity} (Bin {machineState.activeOrderBin})
-                </span>
-              )}
-            </div>
-
-            {readyOrders.length > 0 && (
-              <button
-                onClick={() => onSendToConveyor(readyOrders[0].id)}
-                className="text-xs bg-teal-600 hover:bg-teal-700 text-white font-semibold px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition-colors cursor-pointer"
-              >
-                <Play className="w-3.5 h-3.5 fill-current" />
-                <span>Send Next Parcel ({readyOrders[0].id})</span>
-              </button>
-            )}
-          </div>
-        </div>
-      </div>
-
-      {/* Two columns: Ready for Conveyor list + Recent Activity */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
-        {/* Ready to Infeed */}
-        <div className="bg-white border border-zinc-200/80 rounded-2xl p-6 shadow-xs space-y-4">
-          <div className="flex items-center justify-between pb-3 border-b border-zinc-100">
-            <div>
-              <h3 className="text-base font-bold text-zinc-900">Packed Parcels Ready for Infeed</h3>
-              <p className="text-xs text-zinc-500 mt-0.5">Cartons sealed and awaiting conveyor placement.</p>
-            </div>
-            <span className="text-xs font-mono font-bold px-2 py-0.5 rounded-full bg-teal-50 text-teal-700 border border-teal-200">
-              {readyOrders.length}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-stone-200 text-xs">
+          <div className="px-4 py-3 flex items-center justify-between gap-2">
+            <span className="flex items-center gap-2 text-zinc-600 font-medium">
+              <Cpu className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+              Conveyor ESP32
+            </span>
+            <span className={`px-2 py-0.5 rounded border text-[11px] font-semibold font-mono ${conveyorEsp.tone}`}>
+              {conveyorEsp.text}
             </span>
           </div>
 
-          {readyOrders.length === 0 ? (
-            <p className="text-xs text-zinc-400 py-6 text-center">No parcels currently awaiting conveyor infeed.</p>
-          ) : (
-            <div className="space-y-2.5">
-              {readyOrders.slice(0, 4).map(order => (
-                <div
-                  key={order.id}
-                  className="p-3.5 rounded-xl border border-zinc-200 bg-zinc-50/50 flex items-center justify-between gap-3 text-xs"
-                >
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono font-bold text-zinc-900">{order.id}</span>
-                      <StatusPill status={order.status} size="sm" />
-                    </div>
-                    <p className="text-zinc-600 mt-0.5">
-                      Destination: <strong className="text-zinc-900">{order.destination_city}</strong> &bull; {order.item_count || 1} item(s)
-                    </p>
-                  </div>
+          <div className="px-4 py-3 flex items-center justify-between gap-2">
+            <span className="flex items-center gap-2 text-zinc-600 font-medium">
+              <Cpu className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+              Arm ESP32
+            </span>
+            <span className={`px-2 py-0.5 rounded border text-[11px] font-semibold font-mono ${armEsp.tone}`}>
+              {armEsp.text}
+            </span>
+          </div>
 
-                  <Button
-                    variant="teal"
-                    size="sm"
-                    onClick={() => onSendToConveyor(order.id)}
-                    icon={<Play className="w-3 h-3 fill-current" />}
-                  >
-                    Infeed
-                  </Button>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+          <div className="px-4 py-3 flex items-center justify-between gap-2">
+            <span className="flex items-center gap-2 text-zinc-600 font-medium">
+              <Camera className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+              Camera
+            </span>
+            <span className={`px-2 py-0.5 rounded border text-[11px] font-semibold font-mono ${cameraDisplay.tone}`}>
+              {cameraDisplay.text}
+            </span>
+          </div>
 
-        {/* Quick Warehouse Navigation shortcuts */}
-        <div className="bg-white border border-zinc-200/80 rounded-2xl p-6 shadow-xs space-y-4">
-          <h3 className="text-base font-bold text-zinc-900 pb-3 border-b border-zinc-100">
-            Quick Station Actions
-          </h3>
+          <div className="px-4 py-3 flex items-center justify-between gap-2">
+            <span className="flex items-center gap-2 text-zinc-600 font-medium">
+              <Radio className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+              IR Sensors
+            </span>
+            <span className={`px-2 py-0.5 rounded border text-[11px] font-semibold font-mono ${irDisplay.tone}`}>
+              {irDisplay.text}
+            </span>
+          </div>
 
-          <div className="grid grid-cols-2 gap-3 text-xs">
-            <button
-              onClick={() => onNavigate('picking')}
-              className="p-4 rounded-xl border border-zinc-200 hover:border-teal-500 bg-zinc-50 hover:bg-teal-50/30 transition-all text-left group cursor-pointer"
-            >
-              <ScanLine className="w-5 h-5 text-teal-600 mb-2 group-hover:scale-110 transition-transform" />
-              <h4 className="font-bold text-zinc-900">Floor Picking</h4>
-              <p className="text-zinc-500 text-[11px] mt-0.5">{queue.picking.length} active picking tasks</p>
-            </button>
-
-            <button
-              onClick={() => onNavigate('packing')}
-              className="p-4 rounded-xl border border-zinc-200 hover:border-teal-500 bg-zinc-50 hover:bg-teal-50/30 transition-all text-left group cursor-pointer"
-            >
-              <Boxes className="w-5 h-5 text-teal-600 mb-2 group-hover:scale-110 transition-transform" />
-              <h4 className="font-bold text-zinc-900">Packing Station</h4>
-              <p className="text-zinc-500 text-[11px] mt-0.5">{queue.packing.length} cartons to barcode</p>
-            </button>
-
-            <button
-              onClick={() => onNavigate('conveyor')}
-              className="p-4 rounded-xl border border-zinc-200 hover:border-teal-500 bg-zinc-50 hover:bg-teal-50/30 transition-all text-left group cursor-pointer"
-            >
-              <Cpu className="w-5 h-5 text-teal-600 mb-2 group-hover:scale-110 transition-transform" />
-              <h4 className="font-bold text-zinc-900">Conveyor Monitor</h4>
-              <p className="text-zinc-500 text-[11px] mt-0.5">Live camera &amp; robotic sorter</p>
-            </button>
-
-            <button
-              onClick={() => onNavigate('alerts')}
-              className="p-4 rounded-xl border border-zinc-200 hover:border-teal-500 bg-zinc-50 hover:bg-teal-50/30 transition-all text-left group cursor-pointer"
-            >
-              <Activity className="w-5 h-5 text-teal-600 mb-2 group-hover:scale-110 transition-transform" />
-              <h4 className="font-bold text-zinc-900">Hardware Telemetry</h4>
-              <p className="text-zinc-500 text-[11px] mt-0.5">Check ESP32 sensor signals</p>
-            </button>
+          <div className="px-4 py-3 flex items-center justify-between gap-2">
+            <span className="flex items-center gap-2 text-zinc-600 font-medium">
+              <Gauge className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+              Belt State
+            </span>
+            <span className={`px-2 py-0.5 rounded border text-[11px] font-semibold font-mono ${beltDisplay.tone}`}>
+              {beltDisplay.text}
+            </span>
           </div>
         </div>
+      </section>
+
+      {error && (
+        <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800">
+          {error}
+        </div>
+      )}
+
+      {/* 3. Operational KPI Summary Strip (Unified Single-Truth Aggregates) */}
+      <section className="bg-white border border-stone-200 rounded-lg overflow-hidden">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-stone-200">
+          <button
+            type="button"
+            onClick={() => onNavigate('packing')}
+            className="p-4 text-left hover:bg-stone-50 transition-colors cursor-pointer"
+          >
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 block">
+              Orders Today
+            </span>
+            <span className="text-2xl font-bold font-mono tabular-nums text-zinc-900 mt-1 block">
+              {loading ? '—' : summary?.ordersToday ?? 0}
+            </span>
+            <span className="text-[11px] text-zinc-500 mt-0.5 block">Active store orders</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigate('packing')}
+            className="p-4 text-left hover:bg-stone-50 transition-colors cursor-pointer"
+          >
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 block">
+              Packing Pending
+            </span>
+            <span className="text-2xl font-bold font-mono tabular-nums text-amber-700 mt-1 block">
+              {loading ? '—' : summary?.packingPendingCount ?? 0}
+            </span>
+            <span className="text-[11px] text-zinc-500 mt-0.5 block">Awaiting SKU scan</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigate('labels')}
+            className="p-4 text-left hover:bg-stone-50 transition-colors cursor-pointer"
+          >
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 block">
+              QR Awaiting Print
+            </span>
+            <span className="text-2xl font-bold font-mono tabular-nums text-teal-700 mt-1 block">
+              {loading ? '—' : labelsPending}
+            </span>
+            <span className="text-[11px] text-zinc-500 mt-0.5 block truncate">
+              {labelsEligible} eligible &bull; {labelsPrintedReady} printed
+              {labelsBlocked > 0 ? ` • ${labelsBlocked} blocked` : ''}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigate('conveyor')}
+            className="p-4 text-left hover:bg-stone-50 transition-colors cursor-pointer"
+          >
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 block">
+              Sorted Today
+            </span>
+            <span className="text-2xl font-bold font-mono tabular-nums text-emerald-700 mt-1 block">
+              {loading ? '—' : summary?.sortedToday ?? 0}
+            </span>
+            <span className="text-[11px] text-zinc-500 mt-0.5 block">Placed in Bins 1–3</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigate('logs')}
+            className="p-4 text-left hover:bg-stone-50 transition-colors cursor-pointer col-span-2 sm:col-span-1"
+          >
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 block">
+              Disposal (Bin 4)
+            </span>
+            <span className="text-2xl font-bold font-mono tabular-nums text-red-700 mt-1 block">
+              {loading ? '—' : summary?.disposalCount ?? 0}
+            </span>
+            <span className="text-[11px] text-zinc-500 mt-0.5 block">Rejected / unlabelled</span>
+          </button>
+        </div>
+      </section>
+
+      {/* Live 2-IR Pipeline Progress Checklist & QR Status */}
+      <LiveParcelChecklist
+        progress={progress}
+        compact
+        title="Live Parcel Pipeline Checklist (IR1 → Camera QR → IR2 → Arm)"
+        onOpenConveyor={() => onNavigate('conveyor')}
+      />
+
+      {/* 4 & 5. Asymmetric Main Grid: Physical Destinations (4 cols) + Recent Orders Table (8 cols) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* Physical Destination Overview */}
+        <section className="lg:col-span-4 bg-white border border-stone-200 rounded-lg overflow-hidden">
+          <div className="px-4 py-3 border-b border-stone-200 flex items-center justify-between gap-2 bg-stone-50">
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-900">Physical Sort Bins</h2>
+              <p className="text-[11px] text-zinc-500">Canonical 4-bin actuator assignment</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('labels')}
+              className="text-xs font-medium text-teal-700 hover:underline inline-flex items-center gap-1 cursor-pointer"
+            >
+              Labels <ArrowRight className="w-3 h-3" />
+            </button>
+          </div>
+
+          <div className="divide-y divide-stone-200">
+            {CANONICAL_BINS.map(spec => {
+              const dbBin = summary?.bins?.find(b => b.id === spec.binId || b.bin_number === spec.binNumber);
+              const parcelCount = dbBin?.parcel_count ?? 0;
+              const isActive = dbBin ? dbBin.is_active === 1 : true;
+
+              return (
+                <div key={spec.binId} className="px-4 py-3 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <span className="w-7 h-7 rounded bg-stone-100 border border-stone-200 flex items-center justify-center font-mono text-xs font-bold text-zinc-700 shrink-0">
+                      B{spec.binNumber}
+                    </span>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className={`w-2 h-2 rounded-full shrink-0 ${spec.color.dotClass}`} />
+                        <span className="text-sm font-semibold text-zinc-900 truncate">{spec.displayName}</span>
+                      </div>
+                      <span className="text-[11px] text-zinc-500 block">
+                        {spec.isDisposal ? 'Reject / No QR Policy' : `Route: ${spec.routeCode} • ${isActive ? 'Active' : 'Inactive'}`}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="text-right shrink-0">
+                    <span className="text-lg font-bold font-mono tabular-nums text-zinc-900 block leading-none">
+                      {parcelCount}
+                    </span>
+                    <span className="text-[11px] text-zinc-500">
+                      {spec.isDisposal ? 'disposed' : 'sorted'}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* Recent Customer Orders */}
+        <section className="lg:col-span-8 bg-white border border-stone-200 rounded-lg overflow-hidden">
+          <div className="px-4 py-3 border-b border-stone-200 flex items-center justify-between gap-2 bg-stone-50">
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-900">Recent Customer Orders</h2>
+              <p className="text-[11px] text-zinc-500">Active customer orders entering Packing and Label stations</p>
+            </div>
+            <Button variant="secondary" size="sm" onClick={() => onNavigate('packing')}>
+              Packing Table
+            </Button>
+          </div>
+
+          {!summary || summary.recentOrders.length === 0 ? (
+            <div className="py-12 text-center text-xs text-zinc-500">
+              No active customer orders recorded yet.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr className="border-b border-stone-200 bg-stone-50/70 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                    <th className="py-2.5 px-4">Order</th>
+                    <th className="py-2.5 px-3">Items / Customer</th>
+                    <th className="py-2.5 px-3">Destination</th>
+                    <th className="py-2.5 px-3">Status</th>
+                    <th className="py-2.5 px-3">QR Label</th>
+                    <th className="py-2.5 px-4 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-stone-100">
+                  {summary.recentOrders.map(order => {
+                    const binSpec =
+                      order.status === 'DISPOSED'
+                        ? getCanonicalBinByCode('DISPOSAL')
+                        : getCanonicalBinByCode(order.destination_city);
+                    const canPack = ['CONFIRMED', 'PICKING', 'PICKED', 'PACKING'].includes(order.status);
+                    const canLabel = order.status === 'PACKED';
+
+                    return (
+                      <tr key={order.id} className="hover:bg-stone-50/70">
+                        <td className="py-2.5 px-4 font-mono font-semibold text-zinc-900 whitespace-nowrap">
+                          {order.id}
+                        </td>
+                        <td className="py-2.5 px-3 max-w-[220px]">
+                          <div className="font-medium text-zinc-900 truncate">
+                            {order.items_summary || order.primary_item_name || `${order.item_count || 1} item(s)`}
+                          </div>
+                          <div className="text-[11px] text-zinc-500 truncate">
+                            {order.customer_name || 'Customer'}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 whitespace-nowrap">
+                          {binSpec ? (
+                            <span className={`px-2 py-0.5 rounded border text-[11px] font-semibold ${binSpec.color.badgeClass}`}>
+                              {binSpec.displayName}
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded border bg-red-50 text-red-700 border-red-200 text-[11px] font-semibold">
+                              {order.destination_city || 'Blocked'}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 whitespace-nowrap">
+                          <StatusPill status={order.status} size="sm" />
+                        </td>
+                        <td className="py-2.5 px-3 whitespace-nowrap font-mono text-[11px] text-zinc-600">
+                          {order.status === 'DISPOSED'
+                            ? 'No QR (Disposed)'
+                            : order.label_print_count && order.label_print_count > 0
+                            ? `Printed (${order.label_print_count}x)`
+                            : order.parcel_id
+                            ? 'Generated (Unprinted)'
+                            : 'Pending'}
+                        </td>
+                        <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                          {canPack && (
+                            <Button variant="secondary" size="sm" onClick={() => onNavigate('packing', order.id)}>
+                              Pack
+                            </Button>
+                          )}
+                          {canLabel && (
+                            <Button variant="teal" size="sm" onClick={() => onNavigate('labels')}>
+                              Label
+                            </Button>
+                          )}
+                          {!canPack && !canLabel && (
+                            <span className="text-[11px] text-zinc-400">—</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
       </div>
+
+      {/* 6. Recent Sorting & Scan Activity Table */}
+      <section className="bg-white border border-stone-200 rounded-lg overflow-hidden">
+        <div className="px-4 py-3 border-b border-stone-200 flex items-center justify-between gap-2 bg-stone-50">
+          <div>
+            <h2 className="text-sm font-semibold text-zinc-900">Recent Sorting Activity</h2>
+            <p className="text-[11px] text-zinc-500">Latest optical QR decodes, destination resolutions, and placements</p>
+          </div>
+          <Button variant="secondary" size="sm" onClick={() => onNavigate('logs')}>
+            Audit Logs
+          </Button>
+        </div>
+
+        {!summary || summary.recentActivity.length === 0 ? (
+          <div className="py-10 text-center text-xs text-zinc-500">
+            No scan or sorting events recorded yet.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs border-collapse">
+              <thead>
+                <tr className="border-b border-stone-200 bg-stone-50/70 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                  <th className="py-2.5 px-4">Time</th>
+                  <th className="py-2.5 px-3">Order / Parcel</th>
+                  <th className="py-2.5 px-3">Product</th>
+                  <th className="py-2.5 px-3">Scan Result</th>
+                  <th className="py-2.5 px-3">Destination</th>
+                  <th className="py-2.5 px-4">Routing State</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-stone-100">
+                {summary.recentActivity.map(act => {
+                  const destSpec = getCanonicalBinByCode(act.destination);
+                  const isAccepted = act.scanResult === 'ACCEPTED';
+                  const isDisposal = act.scanResult === 'DISPOSABLE_FALLBACK' || act.destination === 'Disposal';
+
+                  return (
+                    <tr key={act.id} className="hover:bg-stone-50/70">
+                      <td className="py-2.5 px-4 font-mono text-[11px] text-zinc-500 whitespace-nowrap">
+                        <span className="inline-flex items-center gap-1.5">
+                          <Clock className="w-3 h-3 text-zinc-400" />
+                          {formatDateTime(act.timestamp)}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3 font-mono font-semibold text-zinc-900 whitespace-nowrap">
+                        {act.orderId || act.parcelId || 'Unlabelled'}
+                      </td>
+                      <td className="py-2.5 px-3 text-zinc-800 max-w-[220px] truncate">
+                        {act.productSummary || '—'}
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap">
+                        <span
+                          className={`px-2 py-0.5 rounded border text-[11px] font-semibold ${
+                            isAccepted
+                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                              : isDisposal
+                              ? 'bg-red-50 text-red-800 border-red-200'
+                              : 'bg-amber-50 text-amber-800 border-amber-200'
+                          }`}
+                        >
+                          {isAccepted ? 'Valid QR' : isDisposal ? 'Disposal' : act.scanResult}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap">
+                        {destSpec ? (
+                          <span className={`px-2 py-0.5 rounded border text-[11px] font-semibold ${destSpec.color.badgeClass}`}>
+                            {destSpec.displayName}
+                          </span>
+                        ) : (
+                          <span className="font-mono text-zinc-500">{act.destination}</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-4 text-zinc-700">{act.routingState}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
     </div>
   );
 };

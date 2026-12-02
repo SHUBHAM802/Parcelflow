@@ -256,7 +256,7 @@ export const AdminAnalytics: React.FC = () => {
               <span>Optical QR Scanning &amp; Physical Pipeline Analytics</span>
             </h3>
             <p className="text-xs text-zinc-500 mt-0.5">
-              Live webcam decode performance, rejection taxonomy, and robotic arm cycle times.
+              Live webcam decode performance, rejection taxonomy, and automated sorter cycle times.
             </p>
           </div>
           <span className="text-xs font-mono font-bold text-teal-700 bg-teal-50 px-2.5 py-1 rounded border border-teal-200">
@@ -295,7 +295,7 @@ export const AdminAnalytics: React.FC = () => {
             <span className="text-xl font-bold font-mono text-zinc-900 mt-1 block">
               {data?.pipelineAnalytics?.binsStats?.length ?? 4} Bins
             </span>
-            <span className="text-[11px] text-zinc-500 mt-0.5 block">Category-routed allocation</span>
+            <span className="text-[11px] text-zinc-500 mt-0.5 block">Maharashtra, Pune, Delhi &amp; Disposal</span>
           </div>
         </div>
 

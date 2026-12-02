@@ -20,14 +20,14 @@ export const Card: React.FC<CardProps> = ({
   action
 }) => {
   return (
-    <div className={`bg-white border border-zinc-200/80 rounded-xl shadow-xs overflow-hidden ${className}`}>
+    <div className={`bg-white border border-stone-200 rounded-lg overflow-hidden ${className}`}>
       {(header || title || action) && (
-        <div className="px-5 py-4 border-b border-zinc-100 flex items-center justify-between gap-4">
+        <div className="px-5 py-3.5 border-b border-stone-200/80 flex items-center justify-between gap-4">
           {header ? (
             header
           ) : (
             <div>
-              {title && <h3 className="text-base font-semibold text-zinc-900 leading-tight">{title}</h3>}
+              {title && <h3 className="text-sm font-semibold text-zinc-900 leading-tight">{title}</h3>}
               {subtitle && <p className="text-xs text-zinc-500 mt-0.5">{subtitle}</p>}
             </div>
           )}
@@ -36,7 +36,7 @@ export const Card: React.FC<CardProps> = ({
       )}
       <div className="p-5">{children}</div>
       {footer && (
-        <div className="px-5 py-3.5 bg-zinc-50/50 border-t border-zinc-100 flex items-center justify-between text-xs text-zinc-500">
+        <div className="px-5 py-3 bg-stone-50 border-t border-stone-200/80 flex items-center justify-between text-xs text-zinc-500">
           {footer}
         </div>
       )}

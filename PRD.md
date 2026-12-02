@@ -2,7 +2,7 @@
 
 ## 1. Product Overview
 
-ParcelFlow is a full-stack smart e-commerce and warehouse automation platform that bridges digital storefronts with physical fulfillment operations. It integrates an automated parcel sorting system powered by ESP32 microcontrollers, conveyor belts, IR sensors, camera-based detection (OpenCV), and a robotic sorting arm — all controlled and monitored through a unified web application.
+ParcelFlow is a full-stack smart e-commerce and warehouse automation platform that bridges digital storefronts with physical fulfillment operations. It integrates an automated parcel sorting system powered by dual ESP32 microcontrollers, a conveyor belt with 2 IR break-beam sensors (IR1 infeed/scan zone on GPIO 27 and IR2 robotic pick point on GPIO 26), a USB webcam QR scanner (`@zxing/browser`), and a 7-servo PCA9685 robotic sorting arm — all controlled and monitored through a unified web application.
 
 The platform serves three distinct user roles (Customer, Warehouse Operator, Administrator) through dedicated portals, connected to a single shared backend and SQLite database.
 
@@ -102,14 +102,14 @@ Build an integrated platform that:
 - System reset controls
 
 ### 5.5 Hardware / IoT Layer
-- ESP32 microcontroller integration
-- Conveyor belt motor control
-- IR sensor parcel detection
-- Camera/OpenCV-based barcode and dimensional capture
-- Robotic arm sorting with servo-controlled bin placement
-- Real-time telemetry via Socket.io
+- Dual ESP32 microcontroller integration (`conveyor-esp32` & `arm-esp32`)
+- L298N conveyor belt motor control with local IR2 hardware arrest interrupt
+- 2 physical IR break-beam sensors (`IR1` GPIO 27 infeed/scan checkpoint, `IR2` GPIO 26 robotic pickup checkpoint)
+- USB webcam QR barcode verification (`@zxing/browser` + HMAC-SHA256 label validation)
+- 7-servo PCA9685 robotic arm sorting across 4 canonical bins (Maharashtra, Pune, Delhi, Disposal)
+- Real-time telemetry via Socket.io (`pipeline:state`, `sensor:triggered`, `scan:result`, `sorting:completed`)
 - Machine status logging to database
-- Alert generation on hardware faults
+- Alert generation on hardware faults and Disposal routing
 
 ### 5.6 Real-Time Communication
 - Socket.io bidirectional updates for:

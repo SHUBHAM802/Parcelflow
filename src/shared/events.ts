@@ -19,8 +19,20 @@ export interface ServerToClientEvents {
     result: string;
     parcelId?: string;
     orderId?: string;
-    bin?: { number: number; label: string; category?: string } | null;
+    productSummary?: string;
+    bin?: { number: number; label: string; category?: string; routeCode?: string } | null;
     source: string;
+    bridgeOnline?: boolean;
+    timestamp: string;
+  }) => void;
+  'disposal:recorded': (data: {
+    id: string;
+    orderId?: string | null;
+    parcelId?: string | null;
+    productSummary?: string | null;
+    bin: { number: number; label: string };
+    source: string;
+    reason: string;
     timestamp: string;
   }) => void;
   'parcel:at_pick_point': (data: { parcelId: string; orderId: string }) => void;
@@ -53,11 +65,35 @@ export interface DeviceHeartbeatRecord {
   rssi: number | null;
   state_json: string | null;
   is_online: boolean;
+  has_heartbeat?: boolean;
+}
+
+export interface CameraStatusSnapshot {
+  status: 'ACTIVE' | 'READY' | 'DISCONNECTED' | 'ERROR' | 'UNKNOWN';
+  error?: string | null;
+  deviceLabel?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface LatestPipelineActivity {
+  id: string;
+  parcelId: string | null;
+  orderId: string | null;
+  productSummary: string | null;
+  scanResult: string;
+  destination: string;
+  binNumber: number | null;
+  routingState: string;
+  commandStatus?: string | null;
+  bridgeOnline?: boolean;
+  reason?: string | null;
+  timestamp: string;
 }
 
 export interface PipelineSnapshot {
   mode: 'simulator' | 'real';
   devices: DeviceHeartbeatRecord[];
+  camera?: CameraStatusSnapshot;
   conveyor: {
     desiredState: 'RUN' | 'HOLD' | 'STOP';
     speedPct: number;
@@ -68,17 +104,24 @@ export interface PipelineSnapshot {
   irSensors: {
     ir1: 'IDLE' | 'ACTIVE';
     ir2: 'IDLE' | 'ACTIVE';
+    known?: boolean;
   };
   robotArm: {
     state: 'READY' | 'BUSY' | 'IDLE' | 'FAULT';
     currentAction: string;
     targetBin: string | null;
+    online?: boolean;
+    pca9685Online?: boolean | null;
   };
   currentParcel: (Parcel & {
     order_status?: string;
     destination_city?: string;
     customer_name?: string;
+    product_summary?: string | null;
+    primary_sku?: string | null;
+    item_count?: number;
   }) | null;
+  latestActivity?: LatestPipelineActivity | null;
   recentScans: ScanEvent[];
   commands: HardwareCommand[];
   activeFaults: PipelineFault[];

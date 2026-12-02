@@ -17,8 +17,8 @@
 #define SERVER_PORT         3000
 
 // 3. Security & Device Authentication
-// Must match DEVICE_TOKEN in ParcelFlow server .env
-#define DEVICE_TOKEN        "parcelflow-device-token-secret-32ch-min"
+// Must match DEVICE_TOKEN in ParcelFlow server .env (min 32 chars)
+#define DEVICE_TOKEN        "replace_with_secure_device_token_at_least_32_chars"
 
 // 4. Timing & Polling Intervals
 #define HEARTBEAT_INTERVAL_MS 2000
