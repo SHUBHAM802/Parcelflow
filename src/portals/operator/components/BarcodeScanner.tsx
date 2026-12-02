@@ -1,9 +1,15 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { BrowserQRCodeReader } from '@zxing/browser';
+import { BarcodeFormat, DecodeHintType } from '@zxing/library';
 import { apiFetch } from '../../../shared/lib/api';
 import { CameraStatusSnapshot } from '../../../shared/events';
 import { getCanonicalBinByCode } from '../../../shared/bins';
 import { useToast } from '../../../shared/store/toastContext';
+import {
+  formatCameraStartupError,
+  selectPreferredCameraDevice,
+  stopMediaStreamTracks
+} from './cameraUtils';
 import {
   Camera,
   CameraOff,
@@ -11,7 +17,8 @@ import {
   XCircle,
   AlertTriangle,
   Loader2,
-  Scan
+  Scan,
+  RotateCw
 } from 'lucide-react';
 import { Button } from '../../../shared/components/Button';
 
@@ -44,6 +51,72 @@ interface BarcodeScannerProps {
 }
 
 const DUPLICATE_COOLDOWN_MS = 5000;
+const CAMERA_STARTUP_TIMEOUT_MS = 10_000;
+
+function createTimeoutError(): Error {
+  const err = new Error('Camera stream startup timed out after 10 seconds.');
+  err.name = 'TimeoutError';
+  return err;
+}
+
+async function waitForVideoReadyAndPlay(
+  video: HTMLVideoElement,
+  stream: MediaStream,
+  timeoutMs: number
+): Promise<void> {
+  video.muted = true;
+  video.playsInline = true;
+  video.autoplay = true;
+  video.srcObject = stream;
+
+  const waitReady = new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      video.removeEventListener('loadedmetadata', onReady);
+      video.removeEventListener('canplay', onReady);
+      video.removeEventListener('error', onVideoError);
+      clearTimeout(timer);
+    };
+    const onReady = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+    const onVideoError = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const err = new Error('Video element failed to load camera stream.');
+      err.name = 'NotReadableError';
+      reject(err);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(createTimeoutError());
+    }, timeoutMs);
+
+    if (video.readyState >= 1) {
+      onReady();
+      return;
+    }
+    video.addEventListener('loadedmetadata', onReady);
+    video.addEventListener('canplay', onReady);
+    video.addEventListener('error', onVideoError);
+  });
+
+  await waitReady;
+
+  const playPromise = video.play();
+  if (playPromise && typeof playPromise.then === 'function') {
+    await Promise.race([
+      playPromise,
+      new Promise<never>((_, reject) => setTimeout(() => reject(createTimeoutError()), timeoutMs))
+    ]);
+  }
+}
 
 export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
   onScanResult,
@@ -59,6 +132,10 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
   const videoRef = useRef<HTMLVideoElement>(null);
   const readerRef = useRef<BrowserQRCodeReader | null>(null);
   const controlsRef = useRef<any>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const isStartingRef = useRef(false);
+  const startupTokenRef = useRef(0);
+  const unmountedRef = useRef(false);
   const lastScannedRef = useRef<{ payload: string; at: number }>({ payload: '', at: 0 });
   const isSubmittingRef = useRef(false);
   const lastCameraReportedRef = useRef<string>('');
@@ -98,68 +175,111 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
     [onCameraStatusSynced]
   );
 
-  const stopScanning = useCallback(() => {
+  const releaseMediaResources = useCallback(() => {
     if (controlsRef.current) {
       try {
         controlsRef.current.stop();
       } catch {}
       controlsRef.current = null;
     }
+    stopMediaStreamTracks(streamRef.current);
+    streamRef.current = null;
+
+    const videoEl = videoRef.current;
+    if (videoEl) {
+      const existingSrc = videoEl.srcObject as MediaStream | null;
+      if (existingSrc) {
+        stopMediaStreamTracks(existingSrc);
+      }
+      try {
+        videoEl.pause();
+      } catch {}
+      videoEl.srcObject = null;
+    }
+  }, []);
+
+  const refreshEnumeratedDevices = useCallback(async () => {
+    if (typeof navigator === 'undefined' || !navigator?.mediaDevices?.enumerateDevices) {
+      const msg = 'Browser camera API is unavailable here. Open over HTTPS/localhost or use manual QR fallback.';
+      setError(msg);
+      reportCameraStatus('DISCONNECTED', msg);
+      return [] as MediaDeviceInfo[];
+    }
+
+    try {
+      const allDevices = await navigator.mediaDevices.enumerateDevices();
+      const videoDevices = allDevices.filter(d => d.kind === 'videoinput');
+      if (unmountedRef.current) return videoDevices;
+
+      setDevices(videoDevices);
+      if (videoDevices.length > 0) {
+        setSelectedDevice(prev => {
+          if (prev && videoDevices.some(d => d.deviceId === prev)) {
+            return prev;
+          }
+          const preferred = selectPreferredCameraDevice(videoDevices);
+          return preferred?.deviceId || videoDevices[0].deviceId;
+        });
+
+        const preferred = selectPreferredCameraDevice(videoDevices) || videoDevices[0];
+        if (!streamRef.current) {
+          setError(null);
+          reportCameraStatus('READY', null, preferred.label || 'Inspection Camera');
+        }
+      } else {
+        const msg = 'No physical camera found. Connect USB inspection camera or use manual QR fallback.';
+        setSelectedDevice('');
+        setError(msg);
+        reportCameraStatus('DISCONNECTED', msg);
+      }
+      return videoDevices;
+    } catch (err: any) {
+      if (unmountedRef.current) return [] as MediaDeviceInfo[];
+      const mapped = formatCameraStartupError(err);
+      setError(mapped.message);
+      reportCameraStatus(mapped.status, mapped.message);
+      return [] as MediaDeviceInfo[];
+    }
+  }, [reportCameraStatus]);
+
+  const stopScanning = useCallback(() => {
+    startupTokenRef.current += 1;
+    isStartingRef.current = false;
+    setIsLoading(false);
+    releaseMediaResources();
     setIsActive(false);
+
     if (devices.length > 0) {
-      const dev = devices.find(d => d.deviceId === selectedDevice);
+      const dev = devices.find(d => d.deviceId === selectedDevice) || selectPreferredCameraDevice(devices);
       reportCameraStatus('READY', null, dev?.label || null);
     } else {
       reportCameraStatus('DISCONNECTED', 'No physical camera connected.');
     }
-  }, [devices, selectedDevice, reportCameraStatus]);
+  }, [devices, selectedDevice, releaseMediaResources, reportCameraStatus]);
 
   useEffect(() => {
-    readerRef.current = new BrowserQRCodeReader();
+    unmountedRef.current = false;
+    const hints = new Map();
+    hints.set(DecodeHintType.POSSIBLE_FORMATS, [BarcodeFormat.QR_CODE]);
+    hints.set(DecodeHintType.TRY_HARDER, true);
+    readerRef.current = new BrowserQRCodeReader(hints);
 
-    if (typeof navigator === 'undefined' || !navigator?.mediaDevices?.enumerateDevices) {
-      const msg = 'Browser camera API is unavailable here. Connect camera in HTTPS/localhost browser or use manual QR fallback.';
-      setError(msg);
-      reportCameraStatus('DISCONNECTED', msg);
-      return;
-    }
+    refreshEnumeratedDevices();
 
-    BrowserQRCodeReader.listVideoInputDevices()
-      .then(devs => {
-        setDevices(devs || []);
-        if (devs && devs.length > 0) {
-          const rear = devs.find(
-            d =>
-              d.label.toLowerCase().includes('usb') ||
-              d.label.toLowerCase().includes('back') ||
-              d.label.toLowerCase().includes('rear') ||
-              d.label.toLowerCase().includes('environment')
-          );
-          const chosen = rear || devs[0];
-          setSelectedDevice(chosen.deviceId);
-          setError(null);
-          reportCameraStatus('READY', null, chosen.label || 'Inspection Camera');
-        } else {
-          const msg = 'No physical camera found. Connect USB inspection camera or use manual QR fallback.';
-          setError(msg);
-          reportCameraStatus('DISCONNECTED', msg);
-        }
-      })
-      .catch(() => {
-        const msg = 'Unable to access connected camera devices.';
-        setError(msg);
-        reportCameraStatus('DISCONNECTED', msg);
-      });
+    const mediaDevices = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
+    const onDeviceChange = () => {
+      refreshEnumeratedDevices();
+    };
+    mediaDevices?.addEventListener?.('devicechange', onDeviceChange);
 
     return () => {
-      if (controlsRef.current) {
-        try {
-          controlsRef.current.stop();
-        } catch {}
-        controlsRef.current = null;
-      }
+      unmountedRef.current = true;
+      startupTokenRef.current += 1;
+      isStartingRef.current = false;
+      mediaDevices?.removeEventListener?.('devicechange', onDeviceChange);
+      releaseMediaResources();
     };
-  }, [reportCameraStatus]);
+  }, [refreshEnumeratedDevices, releaseMediaResources]);
 
   const submitScan = useCallback(
     async (payload: string, source: 'browser_camera' | 'manual') => {
@@ -210,16 +330,93 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
     [activeOrderId, onScanResult, showToast]
   );
 
-  const startScanning = useCallback(async () => {
-    if (!readerRef.current || !videoRef.current) return;
-    setIsLoading(true);
-    setError(null);
+  const requestStreamWithTimeout = useCallback(
+    async (targetDeviceId: string, myToken: number): Promise<MediaStream> => {
+      if (typeof navigator === 'undefined' || !navigator?.mediaDevices?.getUserMedia) {
+        const secErr = new Error('navigator.mediaDevices.getUserMedia is unavailable.');
+        secErr.name = 'SecurityError';
+        throw secErr;
+      }
 
-    try {
-      const controls = await readerRef.current.decodeFromVideoDevice(
-        selectedDevice || undefined,
-        videoRef.current,
-        result => {
+      const openStream = async (constraints: MediaStreamConstraints): Promise<MediaStream> => {
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          setTimeout(() => reject(createTimeoutError()), CAMERA_STARTUP_TIMEOUT_MS);
+        });
+        const stream = await Promise.race([
+          navigator.mediaDevices.getUserMedia(constraints),
+          timeoutPromise
+        ]);
+        if (unmountedRef.current || startupTokenRef.current !== myToken) {
+          stopMediaStreamTracks(stream);
+          const abortErr = new Error('Camera startup superseded or cancelled.');
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
+        return stream;
+      };
+
+      const primaryConstraints: MediaStreamConstraints = {
+        video: targetDeviceId
+          ? { deviceId: { exact: targetDeviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }
+          : { width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false
+      };
+
+      try {
+        return await openStream(primaryConstraints);
+      } catch (err: any) {
+        if (err?.name === 'OverconstrainedError' && targetDeviceId) {
+          // Retry with exact deviceId only when a USB/virtual camera rejects 1280x720 ideal constraints
+          return await openStream({
+            video: { deviceId: { exact: targetDeviceId } },
+            audio: false
+          });
+        }
+        throw err;
+      }
+    },
+    []
+  );
+
+  const startScanning = useCallback(
+    async (overrideDeviceId?: string) => {
+      if (isStartingRef.current || !readerRef.current || !videoRef.current) return;
+
+      isStartingRef.current = true;
+      const myToken = ++startupTokenRef.current;
+      const targetDeviceId = overrideDeviceId !== undefined ? overrideDeviceId : selectedDevice;
+
+      setIsLoading(true);
+      setIsActive(false);
+      setError(null);
+      releaseMediaResources();
+
+      try {
+        const stream = await requestStreamWithTimeout(targetDeviceId, myToken);
+
+        const videoEl = videoRef.current;
+        if (!videoEl || unmountedRef.current || startupTokenRef.current !== myToken) {
+          stopMediaStreamTracks(stream);
+          return;
+        }
+
+        await waitForVideoReadyAndPlay(videoEl, stream, CAMERA_STARTUP_TIMEOUT_MS);
+
+        if (unmountedRef.current || startupTokenRef.current !== myToken) {
+          stopMediaStreamTracks(stream);
+          return;
+        }
+
+        streamRef.current = stream;
+
+        // Refresh device labels after permission is granted so unreadable empty labels become human-readable
+        const refreshedDevices = await refreshEnumeratedDevices();
+        if (unmountedRef.current || startupTokenRef.current !== myToken) {
+          stopMediaStreamTracks(stream);
+          return;
+        }
+
+        const controls = await readerRef.current.decodeFromStream(stream, videoEl, result => {
           if (!result) return;
           const payload = result.getText()?.trim();
           if (!payload) return;
@@ -234,38 +431,74 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
 
           lastScannedRef.current = { payload, at: now };
           submitScan(payload, 'browser_camera');
-        }
-      );
+        });
 
-      controlsRef.current = controls;
-      setIsActive(true);
-      const dev = devices.find(d => d.deviceId === selectedDevice);
-      reportCameraStatus('ACTIVE', null, dev?.label || 'USB Inspection Camera');
-      if (activeOrderId) {
-        apiFetch('/operator/labels/scanning-state', {
-          method: 'POST',
-          body: JSON.stringify({ orderId: activeOrderId, status: 'SCANNING' })
-        }).catch(() => {});
+        if (unmountedRef.current || startupTokenRef.current !== myToken) {
+          try {
+            controls.stop();
+          } catch {}
+          stopMediaStreamTracks(stream);
+          return;
+        }
+
+        controlsRef.current = controls;
+        setIsActive(true);
+
+        const activeDev =
+          refreshedDevices.find(d => d.deviceId === targetDeviceId) ||
+          devices.find(d => d.deviceId === targetDeviceId);
+        reportCameraStatus('ACTIVE', null, activeDev?.label || 'USB Inspection Camera');
+
+        if (activeOrderId) {
+          apiFetch('/operator/labels/scanning-state', {
+            method: 'POST',
+            body: JSON.stringify({ orderId: activeOrderId, status: 'SCANNING' })
+          }).catch(() => {});
+        }
+      } catch (err: any) {
+        releaseMediaResources();
+        if (unmountedRef.current || startupTokenRef.current !== myToken) return;
+        const mapped = formatCameraStartupError(err);
+        setError(mapped.message);
+        setIsActive(false);
+        reportCameraStatus(mapped.status, mapped.message);
+      } finally {
+        if (!unmountedRef.current && startupTokenRef.current === myToken) {
+          setIsLoading(false);
+        }
+        isStartingRef.current = false;
       }
-    } catch (err: any) {
-      let msg = `Camera error: ${err.message || 'Unable to start stream'}`;
-      let reportState: 'DISCONNECTED' | 'ERROR' = 'ERROR';
-      if (err.name === 'NotAllowedError') {
-        msg = 'Camera permission denied. Allow camera access in browser settings.';
-      } else if (err.name === 'NotFoundError') {
-        msg = 'No inspection camera connected.';
-        reportState = 'DISCONNECTED';
+    },
+    [
+      selectedDevice,
+      devices,
+      activeOrderId,
+      releaseMediaResources,
+      requestStreamWithTimeout,
+      refreshEnumeratedDevices,
+      reportCameraStatus,
+      submitScan
+    ]
+  );
+
+  const handleSelectDevice = useCallback(
+    (nextDeviceId: string) => {
+      setSelectedDevice(nextDeviceId);
+      if (isActive || isStartingRef.current) {
+        startupTokenRef.current += 1;
+        isStartingRef.current = false;
+        releaseMediaResources();
+        setIsActive(false);
+        setIsLoading(false);
+        startScanning(nextDeviceId);
       }
-      setError(msg);
-      reportCameraStatus(reportState, msg);
-    } finally {
-      setIsLoading(false);
-    }
-  }, [selectedDevice, devices, activeOrderId, reportCameraStatus, submitScan]);
+    },
+    [isActive, releaseMediaResources, startScanning]
+  );
 
   useEffect(() => {
-    if (autoStart && selectedDevice && !isActive) {
-      startScanning();
+    if (autoStart && selectedDevice && !isActive && !isStartingRef.current) {
+      startScanning(selectedDevice);
     }
   }, [selectedDevice, autoStart, isActive, startScanning]);
 
@@ -296,18 +529,22 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
             Active Order: {activeOrderId}
           </span>
           <span className="font-mono text-teal-800 bg-teal-50 border border-teal-200 px-2 py-0.5 rounded font-semibold">
-            Expected: {expectedDestination || 'UNROUTABLE'}{expectedCode ? ` (${expectedCode})` : ''}
+            Expected: {expectedDestination || 'UNROUTABLE'}
+            {expectedCode ? ` (${expectedCode})` : ''}
           </span>
         </div>
       )}
+
       {/* Focused Conveyor Scan Zone Viewport */}
       <div className="relative bg-zinc-950 rounded-lg overflow-hidden border border-zinc-800" style={{ minHeight: 230 }}>
+        {/* Keep video mounted & non-hidden during startup so Chromium fires loadedmetadata/canplay */}
         <video
           ref={videoRef}
-          className={`w-full h-auto ${isActive ? '' : 'hidden'}`}
+          className={`w-full h-auto ${isActive ? 'block' : isLoading ? 'block opacity-0' : 'hidden'}`}
           style={{ maxHeight: 300 }}
           muted
           playsInline
+          autoPlay
         />
 
         {!isActive && !isLoading && (
@@ -318,31 +555,32 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
             <div className="space-y-1">
               <p className="text-xs font-semibold text-zinc-100">
                 {syncedStatus === 'READY'
-                  ? 'Inspection Camera Ready'
+                  ? 'Camera Device Available'
                   : syncedStatus === 'ERROR'
-                  ? 'Inspection Camera Error'
-                  : 'Camera Not Connected'}
+                  ? 'Camera Stream Error'
+                  : 'Camera Disconnected'}
               </p>
               <p className="text-[11px] text-zinc-400 max-w-xs">
                 {syncedStatus === 'READY'
-                  ? 'Start camera stream to decode parcel QR labels inside the conveyor scan zone.'
+                  ? 'Device detected. Click Start Camera to grant permission and activate the live QR stream.'
                   : 'Connect an inspection webcam for optical decoding, or paste a QR payload below.'}
               </p>
             </div>
             <Button
               variant={syncedStatus === 'READY' ? 'teal' : 'secondary'}
               size="sm"
-              onClick={startScanning}
-              icon={<Camera className="w-3.5 h-3.5" />}
+              onClick={() => startScanning()}
+              icon={syncedStatus === 'ERROR' ? <RotateCw className="w-3.5 h-3.5" /> : <Camera className="w-3.5 h-3.5" />}
             >
-              {syncedStatus === 'READY' ? 'Start Scan Camera' : 'Retry Camera Check'}
+              {syncedStatus === 'READY' ? 'Start Camera' : 'Retry Camera'}
             </Button>
           </div>
         )}
 
         {isLoading && (
-          <div className="absolute inset-0 flex items-center justify-center bg-zinc-950/85">
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-zinc-950/85 text-zinc-300 text-xs">
             <Loader2 className="w-7 h-7 text-teal-500 animate-spin" />
+            <span>Starting camera stream...</span>
           </div>
         )}
 
@@ -370,26 +608,28 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
               Stop Camera
             </Button>
           ) : (
-            <Button variant="teal" size="sm" onClick={startScanning} disabled={isLoading} icon={<Camera className="w-3.5 h-3.5" />}>
-              {isLoading ? 'Starting...' : 'Start Camera'}
+            <Button
+              variant="teal"
+              size="sm"
+              onClick={() => startScanning()}
+              disabled={isLoading}
+              icon={<Camera className="w-3.5 h-3.5" />}
+            >
+              {isLoading ? 'Starting...' : error ? 'Retry Camera' : 'Start Camera'}
             </Button>
           )}
 
-          {devices.length > 1 && (
+          {devices.length > 0 && (
             <select
+              aria-label="Select inspection camera"
               value={selectedDevice}
-              onChange={e => {
-                setSelectedDevice(e.target.value);
-                if (isActive) {
-                  stopScanning();
-                  setTimeout(startScanning, 200);
-                }
-              }}
-              className="text-xs h-8 px-2 bg-white border border-stone-300 rounded-lg text-zinc-900"
+              onChange={e => handleSelectDevice(e.target.value)}
+              disabled={isLoading}
+              className="text-xs h-8 px-2 bg-white border border-stone-300 rounded-lg text-zinc-900 max-w-[260px]"
             >
-              {devices.map(d => (
-                <option key={d.deviceId} value={d.deviceId}>
-                  {d.label || `Camera ${d.deviceId.slice(0, 8)}`}
+              {devices.map((d, idx) => (
+                <option key={d.deviceId || `cam-${idx}`} value={d.deviceId}>
+                  {d.label || `Camera ${idx + 1} (${(d.deviceId || 'default').slice(0, 8)})`}
                 </option>
               ))}
             </select>
@@ -401,9 +641,16 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
 
       {/* Truthful Camera Error Display */}
       {error && (
-        <div className="bg-red-50 border border-red-200 rounded-lg p-3 text-xs text-red-800 flex items-start gap-2">
-          <XCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
-          <span>{error}</span>
+        <div className="bg-red-50 border border-red-200 rounded-lg p-3 text-xs text-red-800 flex items-center justify-between gap-2">
+          <div className="flex items-start gap-2">
+            <XCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+            <span>{error}</span>
+          </div>
+          {!isLoading && !isActive && (
+            <Button variant="secondary" size="sm" onClick={() => startScanning()}>
+              Retry
+            </Button>
+          )}
         </div>
       )}
 
@@ -456,7 +703,7 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
           type="text"
           value={manualPayload}
           onChange={e => setManualPayload(e.target.value)}
-          placeholder="Manual QR payload (PF1....)"
+          placeholder="Manual QR payload (PUNE, MAHARASHTRA, DELHI, or PF1....)"
           className="flex-1 min-w-0 h-8 px-3 text-xs bg-white border border-stone-300 rounded-lg font-mono text-zinc-900 placeholder:text-zinc-400 focus:outline-none focus:border-teal-600"
         />
         <Button type="submit" variant="secondary" size="sm" icon={<Scan className="w-3.5 h-3.5" />}>

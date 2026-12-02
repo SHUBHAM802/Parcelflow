@@ -43,7 +43,7 @@ export const OperatorHeader: React.FC<OperatorHeaderProps> = ({ pipelineSnapshot
     camStatus === 'ACTIVE'
       ? { state: 'active' as const, detail: 'Active' }
       : camStatus === 'READY'
-      ? { state: 'ready' as const, detail: 'Ready' }
+      ? { state: 'ready' as const, detail: 'Device Available' }
       : camStatus === 'DISCONNECTED'
       ? { state: 'disconnected' as const, detail: 'Not Connected' }
       : camStatus === 'ERROR'

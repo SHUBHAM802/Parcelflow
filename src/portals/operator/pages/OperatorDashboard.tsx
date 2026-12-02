@@ -127,7 +127,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
     camStatus === 'ACTIVE'
       ? { text: 'Active', tone: 'text-emerald-800 bg-emerald-50 border-emerald-200' }
       : camStatus === 'READY'
-      ? { text: 'Ready', tone: 'text-teal-800 bg-teal-50 border-teal-200' }
+      ? { text: 'Device Available', tone: 'text-teal-800 bg-teal-50 border-teal-200' }
       : camStatus === 'DISCONNECTED'
       ? { text: 'Not Connected', tone: 'text-red-800 bg-red-50 border-red-200' }
       : camStatus === 'ERROR'
